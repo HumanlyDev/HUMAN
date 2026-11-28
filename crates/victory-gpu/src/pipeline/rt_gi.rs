@@ -56,7 +56,15 @@ fn skip_non_gi_trace_with(
     // `!reflections`, so `CS_RayMiss` still shades off-screen foreground water
     // reflections with the sky cubemap instead of leaving them black.
     let _ = reflections;
-    if !shadows && (has(b"CS_RaytracedShadows") || has(b"ShadowTrace")) {
+    if !shadows
+        && (has(b"CS_RaytraceShadows")
+            || has(b"CS_RaytracedShadows")
+            || has(b"CS_TraceShadowRays")
+            || has(b"ShadowTrace")
+            || has(b"CS_GenerateShadowMasks_Raytraced")
+            || has(b"CS_LaserLightShadowRaytracing")
+            || has(b"CS_RTDistantLODLightShadow"))
+    {
         return true;
     }
     false
@@ -110,8 +118,13 @@ mod tests {
         }
 
         for non_gi in [
+            b"CS_RaytraceShadows_Mixed_22f3acbc_Wrapped".as_slice(),
             b"CS_RaytracedShadows_Sun".as_slice(),
+            b"CS_TraceShadowRays_Full_457a0336_Wrapped".as_slice(),
             b"CS_LocalLight_ShadowTrace".as_slice(),
+            b"CS_GenerateShadowMasks_Raytraced_59d8d235_Wrapped".as_slice(),
+            b"CS_LaserLightShadowRaytracing_c3ab3042_Wrapped".as_slice(),
+            b"CS_RTDistantLODLightShadow_12345678_Wrapped".as_slice(),
         ] {
             assert!(
                 skip_non_gi_trace_with(true, false, false, false, non_gi),
@@ -120,6 +133,7 @@ mod tests {
             );
             assert!(!skip_non_gi_trace_with(false, false, false, false, non_gi));
             assert!(!skip_non_gi_trace_with(true, true, false, false, non_gi));
+            assert!(!skip_non_gi_trace_with(true, false, false, true, non_gi));
         }
 
         assert!(!skip_non_gi_trace_with(

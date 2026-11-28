@@ -816,3 +816,64 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     }
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
 }
+
+#[test]
+fn an_opaque_mask_reloaded_by_two_readlanes_keeps_its_upper_half_on_wave32() {
+    let words = [
+        0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0x7DA4_0081, // v_cmpx_eq_u32 exec, 1, v0
+        0x7E04_0201, // v_mov_b32 v2, s1
+        0xBEFE_04C1, // s_mov_b64 exec, -1
+        0xD760_0006, 0x0001_0102, // v_readlane_b32 s6, v2, 0
+        0xD760_0007, 0x0001_0302, // v_readlane_b32 s7, v2, 1
+        0xBE98_2406, // s_and_saveexec_b64 s[24:25], s[6:7]
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 5 << 8 | 1, // buffer_store_dword v5, v1, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&words, true, 64);
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1, // 5 user SGPRs, thread id x in v0
+        threads: [64, 1, 1],
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered_on(&native, &p, &HashSet::new(), 32).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else { return };
+    for (lo, hi) in [(0u32, 0xFFFF_FFFFu32), (0xAAAA_5555u32, 0x1234_5678u32)] {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(2) as usize];
+        for u in &shader.user_data {
+            if u.root == RootType::Constants {
+                if u.dword == 0 {
+                    ud[u.index as usize] = lo;
+                } else if u.dword == 1 {
+                    ud[u.index as usize] = hi;
+                }
+            }
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+        let mask = u64::from(lo) | (u64::from(hi) << 32);
+        for i in 0..64u32 {
+            assert_eq!(out[0][i as usize], ((mask >> i) & 1) as u32, "lane {i} mask {mask:#x}");
+        }
+    }
+}

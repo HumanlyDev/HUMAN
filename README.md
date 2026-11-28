@@ -29,19 +29,21 @@ An experimental Xbox Series X|S to Windows x86-64 / Direct3D 12 compatibility la
 ## Key Features & Enhancements
 
 - **CGBJ / `cool_fox` Multi-Threaded Submission & Pareto Residency:**
-  - Thin command recording & 8-way parallel translation (`VICTORY_THIN=1`, `VICTORY_JOIN_PARTS=8`).
+  - Thin command recording & `available_parallelism()`-scaled parallel translation (`VICTORY_THIN=1`, `VICTORY_JOIN_PARTS=8`, plus scaled `thin.rs` / `land.rs` worker defaults).
   - Dedicated copy-queue uploads with upload-before-publish visibility (`VICTORY_UPLOAD_AHEAD=1`, `VICTORY_SHOW_AFTER=1`), async copy-back relay (`VICTORY_RELAY=2`, `VICTORY_WIDE_BACK=1`, `VICTORY_RELAY_COPY=1`), and GPU-side card steps (`VICTORY_CARD_STEPS=2`).
   - 32 GB RAM & 8 GB VRAM residency budgets (`pool.rs`, `residency.rs`, `VICTORY_CARD_BUFFERS_MIN_KB=64`, `VICTORY_LEVELS_ON_DEMAND=1`), plus CPU texture read-back (`VICTORY_TEXTURE_BACK`) and two-plane compose fixes.
+  - **8 GB VRAM / 32 GB RAM & CPU overhead optimizations:** fixed `STAGING_KEPT` and tighter idle texture/staging spares in `pool.rs`, 192 MiB `shadow.rs` snapshot pool cap on limited host RAM, 8-frame `bury_lag()` default, 512 MiB non-RT `memory.rs` arena cap on 8–10 GB GPUs, zero-refcount fast paths in `resource.rs`, `selected_scratch` cache restoration in `draw.rs`, and skipping compilation of unbacked BVH-walking compute shaders when the BVH builder is off.
 - **Optimized Ray-Traced Global Illumination (`VICTORY_RT_GI=1`):**
-  - Automatic Wave32 lowering for `XboxBvhBuilder` (`FIRSTLANE_OWN` on spilled builder scans, safe `WAVE_WIDE` widening for single-wave builder and GI trace/resolve kernels) so NVIDIA Wave32 GPUs (including RTX 4060) run full dynamic + static BVH global illumination.
+  - Automatic Wave32 lowering for `XboxBvhBuilder` (`FIRSTLANE_OWN` on spilled builder scans, safe `WAVE_WIDE` widening for single-wave builder and GI trace/resolve kernels) and `Atom::Opaque` split-mask lowering preserving both 32-bit halves on 32-lane GPUs (verified by hardware `wave64_tests`) so NVIDIA Wave32 GPUs (including RTX 4060) run full dynamic + static BVH global illumination cleanly.
   - **GI-only ray filter:** keeps diffuse GI probes and irradiance shadow visibility enabled while skipping expensive full-res reflection and direct-shadow ray passes (`VICTORY_RT_ALL=1`, `VICTORY_RT_REFLECTIONS=1`, or `VICTORY_RT_SHADOWS=1` re-enable them).
+  - **RT-GI stability & artifact fixes:** safe `VICTORY_BVH_FENCES=1`, `VICTORY_FAST_BVH=0`, and `VICTORY_RT_LOOP_LIMIT=128` defaults in RT-GI launchers alongside `intersect.rs` and `rt_gi.rs` traversal/resource fixes (while retaining `VICTORY_FAST_BVH=1` and `VICTORY_BVH_FENCES=0` overrides for experimentation).
   - **64 KiB BVH page-straddle fast path:** skips the second `SLOT_MEMORY` lookup and heap handle creation on 99.9% of 128-byte `BOX32` nodes.
-  - **Hardware `FMad` BVH slab tests (`VICTORY_FAST_BVH=1`)** and **bounded ray traversal (`VICTORY_RT_LOOP_LIMIT=96`)** + fence-free builder atomics (`VICTORY_BVH_FENCES=0`).
-  - **VRAM-scaled BVH arena budget & cold-page eviction:** caps `memory.rs` arenas at 1,280 MiB on 8–10 GB GPUs (2 GiB on 12–16 GB, 3 GiB on 24 GB) and recycles cold unowned pages instead of stalling.
+  - **VRAM-scaled BVH arena budget & cold-page eviction:** caps `memory.rs` arenas at 1,024 MiB (or 512 MiB non-RT) on 8–10 GB GPUs (2 GiB on 12–16 GB, 3 GiB on 24 GB) and recycles cold unowned pages instead of stalling.
 - **DirectStorage & BCPack (`victory-hle`):**
   - Parallel DirectStorage / zlib / BCPack decompression, plus optional DX12 Async Compute BCPack offload (`--features gpu-bcpack` + `VICTORY_GPU_BCPACK=1` via `bcpack-gpu-sdk v0.13.0`).
 - **Directional Screen-Space Indirect Fallback (`ambient.rs`):**
   - When RT GI is off, estimates directional first-order SH indirect bounce from `CS_CacheScreenSpaceRadiance` (`VICTORY_AMBIENT=0.8`) and clamps indoor fog scattering (`VICTORY_AMBIENT_AIR=1.5`).
+  - **Compute shader optimizations:** `groupshared` depth tile caching (`s_z[10][10]`) in `raise()`, parallel group reduction in `mean()`, tiled `groupshared` `gather()`, 8-tap (4-tap in RT mode) golden-angle SSAO, and `[numthreads(8, 8, 4)]` `clear_air()`.
 
 ---
 

@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     /// Non-GI reflection/shadow ray trace skipped under `VICTORY_RT_GI=1`.
     #[cfg(windows)]
     pub(crate) skip_rt_non_gi: bool,
+    /// Whether this compute shader has non-BVH sky/probe fallback code.
+    #[cfg(windows)]
+    pub(super) has_bvh_fallback: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// Whether its code walks the ray-tracing structures, once looked at
@@ -125,6 +128,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 skip_rt_non_gi: stage == "compute" && rt_gi::skip_non_gi_trace(bytes),
+                #[cfg(windows)]
+                has_bvh_fallback: stage == "compute" && has_fallback_without_bvh(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -229,6 +234,10 @@ impl Shader {
     fn walks(&self) -> bool {
         *self.walks.get_or_init(|| container_walks(&self.container))
     }
+
+    pub(super) fn walks_without_fallback(&self, hold_all: bool) -> bool {
+        self.stage == "compute" && self.walks() && (hold_all || !self.has_bvh_fallback)
+    }
 }
 
 /// Whether a console container's code tests rays against the nodes of a
@@ -271,36 +280,34 @@ fn has_fallback_without_bvh(container: &[u8]) -> bool {
         || has(b"CS_SkyVisibility")
 }
 
+#[cfg(windows)]
+pub(super) fn bvh_hold_mode() -> (bool, bool) {
+    static MODE: OnceLock<(bool, bool)> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let val = std::env::var("VICTORY_BVH_HOLD").unwrap_or_default();
+        let trimmed = val.trim();
+        (trimmed != "0", trimmed.eq_ignore_ascii_case("all"))
+    })
+}
+
 /// Whether a dispatch with the title's pipeline `this` is held back
 /// because its program walks ray-tracing structures nothing has built
 /// (`VICTORY_BVH_HOLD=0` runs them anyway; `VICTORY_BVH_HOLD=all` holds
 /// reflection and sky-visibility fallbacks too; on by default).
 #[cfg(windows)]
 pub(crate) fn walk_held(this: This) -> bool {
-    static MODE: OnceLock<(bool, bool)> = OnceLock::new();
     if this.is_null() {
         return false;
     }
-    let &(hold, hold_all) = MODE.get_or_init(|| {
-        let val = std::env::var("VICTORY_BVH_HOLD").unwrap_or_default();
-        let trimmed = val.trim();
-        (trimmed != "0", trimmed.eq_ignore_ascii_case("all"))
-    });
+    let (hold, hold_all) = bvh_hold_mode();
     if !hold {
         return false;
     }
     let p = pipeline(this);
-    if !p.shaders.iter().any(|s| s.stage == "compute" && s.walks()) {
+    if !p.shaders.iter().any(|s| s.walks_without_fallback(hold_all)) {
         return false;
     }
-    if !hold_all
-        && p.shaders
-            .iter()
-            .any(|s| s.stage == "compute" && has_fallback_without_bvh(&s.container))
-    {
-        return false;
-    }
-    if BUILDER.lock().unwrap_or_else(|e| e.into_inner()).whole {
+    if rt_gi::builder_enabled() && BUILDER.lock().unwrap_or_else(|e| e.into_inner()).whole {
         return false;
     }
     if WALKS_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {

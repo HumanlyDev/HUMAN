@@ -4845,10 +4845,25 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
         if old == new {
             continue;
         }
-        for (n, (old, new)) in old.chunks_exact_mut(step).zip(new.chunks_exact(step)).enumerate() {
-            if old != new {
-                old.copy_from_slice(new);
-                out.push(first + (b * AT_A_TIME + n) as u32);
+        if step == 32 {
+            for (n, (old, new)) in old.chunks_exact_mut(32).zip(new.chunks_exact(32)).enumerate() {
+                // SAFETY: each chunk is exactly 32 bytes (four unaligned u64s).
+                let diff = unsafe {
+                    let a = old.as_ptr().cast::<[u64; 4]>().read_unaligned();
+                    let b = new.as_ptr().cast::<[u64; 4]>().read_unaligned();
+                    (a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])
+                };
+                if diff != 0 {
+                    old.copy_from_slice(new);
+                    out.push(first + (b * AT_A_TIME + n) as u32);
+                }
+            }
+        } else {
+            for (n, (old, new)) in old.chunks_exact_mut(step).zip(new.chunks_exact(step)).enumerate() {
+                if old != new {
+                    old.copy_from_slice(new);
+                    out.push(first + (b * AT_A_TIME + n) as u32);
+                }
             }
         }
     }
