@@ -3814,6 +3814,7 @@ impl State {
                         TESTED_DEPTH.set((reader.3, true));
                     }
                     made.push((slot, first * 32));
+                    self.selected_scratch = selected;
                     continue;
                 }
                 let depth_before = TESTED_DEPTH.get();

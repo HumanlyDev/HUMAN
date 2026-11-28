@@ -210,14 +210,23 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
+groupshared float3 s_mean[64];
 [RootSignature(RS)]
-[numthreads(1, 1, 1)]
-void mean() {
-    float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
-    float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+[numthreads(64, 1, 1)]
+void mean(uint gi : SV_GroupIndex) {
+    float3 local = 0;
+    for (uint i = gi; i < CELLS; i += 64) local += cells[i].rgb;
+    s_mean[gi] = local;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32; s > 0; s >>= 1) {
+        if (gi < s) s_mean[gi] += s_mean[gi + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0) {
+        float4 was = cells[CELLS];
+        float3 now = s_mean[0] * (1.0 / CELLS);
+        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    }
 }
 #endif
 
@@ -233,35 +242,48 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+groupshared float4 s_pos[64];
+groupshared float3 s_lit[64];
 [RootSignature(RS)]
-[numthreads(8, 2, 1)]
-void gather(uint3 at : SV_DispatchThreadID) {
+[numthreads(8, 8, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    bool in_bounds = at.x < PX && at.y < PY;
     float2 size = float2(width, height);
-    float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
+    float3 p = in_bounds ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0.0, 0.0, 1.0);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
-    for (uint i = 0; i < CELLS; i++) {
-        float4 c = cells[CELLS + 1 + i];
-        float3 L = cells[i].rgb;
-        float3 d = c.xyz - p;
-        float dd = dot(d, d);
-        float w = c.w / (dd + r2);
-        float3 dir = d / sqrt(dd + 0.25 * r2);
-        whole += w;
-        toward += w * dir;
-        light += w * L;
-        red += w * L.r * dir;
-        green += w * L.g * dir;
-        blue += w * L.b * dir;
+    for (uint base = 0; base < CELLS; base += 64) {
+        s_pos[gi] = cells[CELLS + 1 + base + gi];
+        s_lit[gi] = cells[base + gi].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        if (in_bounds) {
+            for (uint j = 0; j < 64; j++) {
+                float4 c = s_pos[j];
+                float3 L = s_lit[j];
+                float3 d = c.xyz - p;
+                float dd = dot(d, d);
+                float w = c.w / (dd + r2);
+                float3 dir = d * rsqrt(dd + 0.25 * r2);
+                whole += w;
+                toward += w * dir;
+                light += w * L;
+                red += w * L.r * dir;
+                green += w * L.g * dir;
+                blue += w * L.b * dir;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
-    whole = max(whole, 1e-6);
-    light /= whole;
-    toward /= whole;
-    uint at0 = (at.y * PX + at.x) * 3;
-    points[at0] = float4(red / whole - light.r * toward, light.r);
-    points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
-    points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+    if (!in_bounds) return;
+    float inv_w = rcp(max(whole, 1e-6));
+    light *= inv_w;
+    toward *= inv_w;
+    uint at0 = (at.y * PX + at.x) * 4;
+    points[at0] = float4(red * inv_w - light.r * toward, light.r);
+    points[at0 + 1] = float4(green * inv_w - light.g * toward, light.g);
+    points[at0 + 2] = float4(blue * inv_w - light.b * toward, light.b);
+    points[at0 + 3] = float4(p.z, 0.0, 0.0, 0.0);
 }
 #endif
 
@@ -271,20 +293,23 @@ RWTexture3D<float3> scattered : register(u0);
 // seconds showed it, and of the surface seen in this direction (towards a
 // window the air outside may be as bright as the sky is).
 [RootSignature(RS)]
-[numthreads(8, 8, 2)]
+[numthreads(8, 8, 4)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
-    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
     // A NaN or infinity in the air is summed along every view ray through it:
     // black or white patches floating in the sky and rooms.
     if (any(isnan(c)) || any(isinf(c))) { scattered[at] = 0; return; }
+    bool rt_mode = (flags & 1u) != 0;
+    bool has_kept = (flags & 2u) != 0;
+    if (rt_mode || air <= 0.0 || !has_kept) return;
+    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+    uint at0 = (q.y * PX + q.x) * 4;
+    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float far = float(at.z) / float(d);
+    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
 }
@@ -292,6 +317,28 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
+static const float GA_C = -0.73736888;
+static const float GA_S = 0.67549029;
+static const float RAD8[8] = {
+    0.25000000, 0.43301270, 0.55901699, 0.66143783,
+    0.75000000, 0.82915620, 0.90138782, 0.96824584
+};
+static const float RAD4[4] = {
+    0.35355339, 0.61237244, 0.79056942, 0.93541435
+};
+groupshared float s_z[10][10];
+float3 pos_from_z(int2 p, float z, float2 inv_size, float2 xy_scale) {
+    float2 ndc = (float2(p) + 0.5) * inv_size * 2.0 - 1.0;
+    return float3(ndc * xy_scale * z, z);
+}
+float3 seen_fast(int2 p, float2 inv_size, float2 dscale, int2 dmax, float2 xy_scale) {
+    float2 pf = float2(p) + 0.5;
+    int2 dp = clamp(int2(pf * dscale), int2(0, 0), dmax);
+    float d = depth.Load(int3(dp, 0));
+    float z = min(near / max(d, 1e-7), 1000.0);
+    float2 ndc = pf * inv_size * 2.0 - 1.0;
+    return float3(ndc * xy_scale * z, z);
+}
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -306,33 +353,72 @@ uint pack(float3 c) {
 }
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void raise(uint3 at : SV_DispatchThreadID) {
+void raise(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
     float2 size = float2(width, height);
+    float2 inv_size = rcp(size);
+    float2 dscale = float2(depth_width, depth_height) * inv_size;
+    int2 dmax = int2(depth_width, depth_height) - 1;
+    int2 smax = int2(width, height) - 1;
+    int2 base = int2(gid.xy) * 8 - 1;
+    for (uint idx = gi; idx < 100u; idx += 64u) {
+        uint lx = idx % 10u;
+        uint ly = idx / 10u;
+        int2 sp = clamp(base + int2(lx, ly), int2(0, 0), smax);
+        int2 dp = clamp(int2((float2(sp) + 0.5) * dscale), int2(0, 0), dmax);
+        float d = depth.Load(int3(dp, 0));
+        s_z[ly][lx] = min(near / max(d, 1e-7), 1000.0);
+    }
+    GroupMemoryBarrierWithGroupSync();
     if (at.x >= width || at.y >= height) return;
+    float2 xy_scale = float2(tan_y * size.x * inv_size.y, -tan_y);
     int2 p = int2(at.xy);
-    float3 c = seen(p, size);
-    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
-    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
-    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
-    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
-    if (dot(n, c) > 0.0) n = -n;
-    // How open it is (as in beloooo's cd9f78ce).
+    uint lx = gtid.x + 1u;
+    uint ly = gtid.y + 1u;
+    float cz = s_z[ly][lx];
+    float3 c = pos_from_z(p, cz, inv_size, xy_scale);
+    bool rt_mode = (flags & 1u) != 0;
+    float3 n = float3(0.0, 0.0, -1.0);
     float open = 1.0;
-    float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
-    if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
-        float sum = 0.0;
-        const int N = 12;
-        for (int i = 0; i < N; i++) {
-            float a = i * 2.399963 + noise * 6.2831853;
-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
-            float vv = dot(v, v);
-            float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+    if (c.z < 400.0) {
+        float3 l = pos_from_z(p + int2(-1, 0), s_z[ly][lx - 1u], inv_size, xy_scale);
+        float3 r = pos_from_z(p + int2(1, 0), s_z[ly][lx + 1u], inv_size, xy_scale);
+        float3 u = pos_from_z(p + int2(0, -1), s_z[ly - 1u][lx], inv_size, xy_scale);
+        float3 d = pos_from_z(p + int2(0, 1), s_z[ly + 1u][lx], inv_size, xy_scale);
+        float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+        float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+        n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+        if (dot(n, c) > 0.0) n = -n;
+        // How open it is (as in beloooo's cd9f78ce).
+        float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
+        if (strength > 0.0 && px >= 1.5) {
+            float s0, c0;
+            sincos(noise * 6.2831853, s0, c0);
+            float2 dir = float2(c0, s0);
+            float inv_r2 = rcp(radius * radius);
+            float sum = 0.0;
+            if (rt_mode) {
+                for (int i = 0; i < 4; i++) {
+                    float2 o = dir * (RAD4[i] * px);
+                    float3 v = seen_fast(p + int2(round(o)), inv_size, dscale, dmax, xy_scale) - c;
+                    float vv = dot(v, v);
+                    float over = dot(v, n) - 0.004 * c.z - 0.005;
+                    sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
+                    dir = float2(dir.x * GA_C - dir.y * GA_S, dir.x * GA_S + dir.y * GA_C);
+                }
+                open = saturate(1.0 - strength * (2.0 / 4.0) * sum);
+            } else {
+                for (int i = 0; i < 8; i++) {
+                    float2 o = dir * (RAD8[i] * px);
+                    float3 v = seen_fast(p + int2(round(o)), inv_size, dscale, dmax, xy_scale) - c;
+                    float vv = dot(v, v);
+                    float over = dot(v, n) - 0.004 * c.z - 0.005;
+                    sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
+                    dir = float2(dir.x * GA_C - dir.y * GA_S, dir.x * GA_S + dir.y * GA_C);
+                }
+                open = saturate(1.0 - strength * (2.0 / 8.0) * sum);
+            }
         }
-        open = saturate(1.0 - strength * 2.0 * sum / N);
     }
     float3 found;
     if (constant > 0.0) {
@@ -340,7 +426,6 @@ void raise(uint3 at : SV_DispatchThreadID) {
         light[p] = pack(found);
         return;
     }
-    bool rt_mode = (flags & 1u) != 0;
     bool has_kept = (flags & 2u) != 0;
     bool keep_sky_flag = (flags & 4u) != 0;
     if (!has_kept) {
@@ -348,24 +433,26 @@ void raise(uint3 at : SV_DispatchThreadID) {
     } else {
         // Between the four points around, those at its own depth first; which
         // four is dithered a little.
-        float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+        float2 g = (float2(p) + 0.5) * inv_size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
         int2 g0 = int2(floor(g));
         float2 f = g - float2(g0);
         float4 sr = 0, sg = 0, sb = 0;
         float sum = 0;
+        float inv_cz = rcp(c.z);
         for (int k = 0; k < 4; k++) {
             int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-            float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+            uint at0 = (q.y * PX + q.x) * 4;
+            float z = points[at0 + 3].x;
             float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-            float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-            uint at0 = (q.y * PX + q.x) * 3;
+            float w = (b.x * b.y + 1e-3) * rcp(0.02 + abs(z - c.z) * inv_cz);
             sr += w * points[at0];
             sg += w * points[at0 + 1];
             sb += w * points[at0 + 2];
             sum += w;
         }
-        float3 all = float3(sr.w, sg.w, sb.w) / sum;
-        found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+        float inv_sum = rcp(sum);
+        float3 all = float3(sr.w, sg.w, sb.w) * inv_sum;
+        found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) * inv_sum;
         found = clamp(found, 0.2 * all, 2.5 * all);
         found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
         found = max(found, float3(0.06, 0.06, 0.07) * level * open);
@@ -390,7 +477,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         was = any(isnan(was)) || any(isinf(was)) ? 0.0 : was;
         if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
         if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-        float top = max(dot(found, LUMA) * 6.0, 4.0);
+        float top = max(dot(found, LUMA) * most, 2.0);
         float has = dot(was, LUMA);
         was *= min(1.0, top / max(has, 1e-6));
         light[p] = pack(max(was, found * rt_floor));
@@ -402,7 +489,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
-const POINT_BYTES: u64 = 160 * 90 * 48;
+const POINT_BYTES: u64 = 160 * 90 * 64;
 
 struct Pass {
     root: ID3D12RootSignature,
@@ -505,7 +592,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     };
     let rt_mode = crate::pipeline::builder_runs();
     let has_kept = KEPT.load(Ordering::Relaxed);
-    if role == Role::Air && (rt_mode || constant > 0.0 || air() == 0.0 || !has_kept) {
+    if role == Role::Air && (constant > 0.0 || (!rt_mode && (air() == 0.0 || !has_kept))) {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -556,11 +643,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(4)),
             Role::Resolve => {
                 if constant == 0.0 && has_kept {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.gather, 20, 12, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }

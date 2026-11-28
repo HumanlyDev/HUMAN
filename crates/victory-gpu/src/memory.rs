@@ -92,7 +92,7 @@ fn pages_for_vram(dedicated_bytes: Option<u64>, override_mb: Option<u64>) -> usi
     }
     const GIB: u64 = 1 << 30;
     match dedicated_bytes {
-        Some(bytes) if bytes <= 10 * GIB => 1280 * 16,
+        Some(bytes) if bytes <= 10 * GIB => 1024 * 16,
         Some(bytes) if bytes <= 18 * GIB => 2048 * 16,
         _ => 3072 * 16,
     }
@@ -105,6 +105,12 @@ fn max_pages() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok());
         let vram = host().and_then(|h| h.dedicated_video_memory());
+        if override_mb.is_none()
+            && !crate::pipeline::rt_gi::builder_enabled()
+            && vram.is_some_and(|bytes| bytes <= 10 * (1 << 30))
+        {
+            return 512 * 16;
+        }
         pages_for_vram(vram, override_mb)
     })
 }
@@ -1364,7 +1370,7 @@ mod tests {
     #[test]
     fn vram_budget_scales_by_gpu_tier_and_cold_eviction_respects_owners_and_age() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(pages_for_vram(Some(8 * GIB), None), 1280 * 16);
+        assert_eq!(pages_for_vram(Some(8 * GIB), None), 1024 * 16);
         assert_eq!(pages_for_vram(Some(16 * GIB), None), 2048 * 16);
         assert_eq!(pages_for_vram(Some(24 * GIB), None), 3072 * 16);
         assert_eq!(pages_for_vram(None, None), 3072 * 16);

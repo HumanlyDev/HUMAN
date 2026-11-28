@@ -244,23 +244,21 @@ pub fn group_sync() -> u8 {
 }
 
 /// Whether buffer atomics of the ray-tracing structure builder stand between
-/// two fences (`VICTORY_BVH_FENCES=0`: they do not; defaults to `false` when
-/// `VICTORY_RT_GI=1` unless explicitly overridden). Part of the translation:
-/// the shader cache keys on it.
+/// two fences (`VICTORY_BVH_FENCES=0`: they do not; defaults to `true` so
+/// bottom-up dynamic BLAS builds remain coherent across SMs). Part of the
+/// translation: the shader cache keys on it.
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_BVH_FENCES").ok().as_deref() {
         Some("0") => false,
         Some("1") => true,
-        _ => !std::env::var("VICTORY_RT_GI")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        _ => true,
     })
 }
 
 /// Iteration cap for compute shaders containing `image_bvh*_intersect_ray`
 /// when `VICTORY_SHADER_LOOP_LIMIT` is unset (`VICTORY_RT_LOOP_LIMIT`,
-/// default `96`).
+/// default `128`).
 pub fn rt_loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -268,7 +266,7 @@ pub fn rt_loop_limit() -> u32 {
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|&n| n >= 1)
-            .unwrap_or(96)
+            .unwrap_or(128)
     })
 }
 
@@ -296,6 +294,19 @@ pub fn fast_bvh() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("VICTORY_FAST_BVH")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
+/// Relaxes `-0.0` vs `+0.0` ordering in `v_min_f32`/`v_max_f32`, `v_fract_f32`
+/// clamping, and fuses `v_mad_f32`/`v_madak_f32`/`v_madmk_f32` into hardware
+/// `FMad` (`VICTORY_FAST_FLOAT=1`) for faster shader ALU on NVIDIA/non-RDNA
+/// GPUs. Part of the translation: the shader cache keys on it.
+pub fn fast_float() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FAST_FLOAT")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     })
@@ -544,6 +555,7 @@ fn safe_rt_wide_candidate(c: &Container, native: &NativeProgram) -> bool {
         || has(b"CS_PrimaryProbes")
         || has(b"CS_SkyVisibility")
         || has(b"CS_RaytracingResolve")
+        || has(b"CS_TransmissionVolumetrics")
     {
         return true;
     }
@@ -961,8 +973,9 @@ fn widen(
 ///   exempted fallback pass compiles with forced root miss so direct `victory`
 ///   launches without `Play-HUMAN.cmd` still never read unbuilt BVH memory.
 /// - When `VICTORY_RT_GI=1` (without `VICTORY_RT_ALL` / `VICTORY_RT_REFLECTIONS`),
-///   non-GI reflection passes (`CS_RaytraceVBuffer`, `CS_Reflections_Raytrace`,
-///   `CS_GlossyReflections`) also force root miss.
+///   non-GI reflection and water fallback passes (`CS_RaytraceVBuffer`,
+///   `CS_Reflections_Raytrace`, `CS_GlossyReflections`, `CS_PPR_Raytrace`,
+///   `CS_DeferredFallback_BVH`) also force root miss.
 fn rt_gi_reflection_miss(c: &Container, native: &NativeProgram) -> bool {
     if native.stage != HwStage::Cs {
         return false;
@@ -991,6 +1004,8 @@ fn rt_gi_reflection_miss(c: &Container, native: &NativeProgram) -> bool {
         && (has(b"CS_RaytraceVBuffer")
             || has(b"CS_Reflections_Raytrace")
             || has(b"CS_GlossyReflections")
+            || has(b"CS_PPR_Raytrace")
+            || has(b"CS_DeferredFallback_BVH")
             || has(b"CS_SkyVisibility"))
     {
         return true;
@@ -1001,7 +1016,11 @@ fn rt_gi_reflection_miss(c: &Container, native: &NativeProgram) -> bool {
     if !gi || all || reflections || has(b"SkyVisibility") {
         return false;
     }
-    has(b"CS_RaytraceVBuffer") || has(b"CS_Reflections_Raytrace") || has(b"CS_GlossyReflections")
+    has(b"CS_RaytraceVBuffer")
+        || has(b"CS_Reflections_Raytrace")
+        || has(b"CS_GlossyReflections")
+        || has(b"CS_PPR_Raytrace")
+        || has(b"CS_DeferredFallback_BVH")
 }
 
 /// The translated program, and the wave size it requires of the host.
