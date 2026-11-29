@@ -334,6 +334,34 @@ impl Module {
         }
     }
 
+    /// The `dx.op` calls in block order, with their arguments (inlay tests
+    /// check that a module emitted the stores it was asked for).
+    #[cfg(test)]
+    pub(crate) fn calls(&self) -> Vec<(&str, &[V])> {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter_map(|&i| {
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    return None;
+                };
+                Some((self.funcs[*f as usize].name.as_str(), args.as_ref()))
+            })
+            .collect()
+    }
+
+    /// The value of a module float constant.
+    #[cfg(test)]
+    pub(crate) fn float_const(&self, v: V) -> Option<f32> {
+        let V::Const(i) = v else {
+            return None;
+        };
+        match &self.consts[i as usize].1 {
+            Const::Float(bits) => Some(f32::from_bits(*bits)),
+            _ => None,
+        }
+    }
+
     /// A function declaration (or `main` with `body`), found by name.
     pub fn function(&mut self, name: &str, ty: Ty, attr: Option<Attr>, body: bool) -> V {
         if let Some(&i) = self.func_ids.get(name) {

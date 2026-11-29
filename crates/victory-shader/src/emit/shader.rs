@@ -616,8 +616,66 @@ impl Shader {
         }
     }
 
+    /// On a host without barycentrics the console's `SV_Barycentrics` is an
+    /// ordinary `BARY` interpolant read by the pixel shader
+    /// ([`container::host_elements`]). Every vertex shader writes it, not
+    /// just the mesh fallback's ([`super::mesh_vs`]): an ordinary pipeline
+    /// pairs a translated vertex shader with such a pixel shader, and vkd3d
+    /// requires the pixel input to have a matching vertex output.
+    ///
+    /// The two elements go at the end of the output signature and the stores
+    /// use their ids there, so no existing element's id or register moves.
+    fn write_bary_outputs(&mut self) {
+        if super::lower::host_barycentrics()
+            || self.pixel
+            || self.threads.is_some()
+            || self.mesh.is_some()
+            || self.geometry.is_some()
+        {
+            return;
+        }
+        // Already written (the mesh fallback's vertex shader), or declared
+        // by the console's own signature: do not add a second pair.
+        if self.outputs.iter().any(|e| e.name == "BARY" || e.kind == 28) {
+            return;
+        }
+        // `host_elements` pins the pixel inputs to these two registers'
+        // first three columns. An output already there cannot be displaced
+        // (the pixel stage links by register): keep that shader as it was
+        // rather than declaring two overlapping elements.
+        let taken = |e: &SigElement| {
+            matches!(e.row, Some(28 | 29)) && e.col < 3 && e.col + e.cols > 0
+        };
+        if self.outputs.iter().any(taken) {
+            debug_assert!(false, "a vertex output uses a register reserved for BARY");
+            return;
+        }
+        let b = self.entry;
+        let third = self.m.f32((1.0f32 / 3.0).to_bits());
+        for index in 0..2u32 {
+            let id = self.outputs.len() as u32;
+            for col in 0..3u8 {
+                let args = [self.m.i32(id), self.m.i32(0), self.m.i8(col), third];
+                self.op(b, "storeOutput.f32", Attr::NoUnwind, self.t.void, 5, &args);
+            }
+            self.outputs.push(SigElement {
+                name: "BARY".into(),
+                index,
+                kind: 0,
+                comp: 9,
+                interp: 1, // constant, like the fallback's per-primitive outputs
+                row: Some(28 + index),
+                col: 0,
+                cols: 3,
+                usage: 0x7,
+                half: false,
+            });
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        self.write_bary_outputs();
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -1145,5 +1203,121 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bitcode::Term;
+    use super::*;
+    use crate::dxbc::{Container, FourCC};
+
+    fn outputs(dxil: &[u8]) -> Vec<SigElement> {
+        let c = Container::parse(dxil).unwrap();
+        super::super::signature(c.part(FourCC::OSG1).unwrap().data).unwrap()
+    }
+
+    /// One vertex output written by the program itself, before anything the
+    /// emitter adds.
+    fn vertex_with_an_output() -> Shader {
+        let mut s = Shader::new(false);
+        s.outputs = vec![SigElement {
+            name: "TEXCOORD".into(),
+            index: 3,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(1),
+            col: 0,
+            cols: 2,
+            usage: 0x3,
+            half: false,
+        }];
+        let b = s.entry;
+        for col in 0..2u8 {
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), s.m.f32(0)];
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        s.m.terminate(b, Term::Ret);
+        s
+    }
+
+    /// A vertex shader whose program writes no outputs at all still gets the
+    /// two BARY outputs and their six constant stores, so a pixel shader
+    /// reading barycentrics links with it.
+    #[test]
+    fn plain_vertex_shader_writes_bary_without_support() {
+        let bary = &super::super::lower::TEST_BARYCENTRICS;
+        bary.set(Some(false));
+        let mut s = Shader::new(false);
+        s.write_bary_outputs();
+        let zero = s.m.i32(0);
+        let ids = [s.m.i32(0), s.m.i32(1)];
+        let columns = [s.m.i8(0), s.m.i8(1), s.m.i8(2)];
+        let third = s.m.f32((1.0f32 / 3.0).to_bits());
+        assert_eq!(s.m.float_const(third), Some(1.0 / 3.0));
+        let stores: Vec<_> = s
+            .m
+            .calls()
+            .into_iter()
+            .filter(|(name, _)| *name == "dx.op.storeOutput.f32")
+            .collect();
+        assert_eq!(stores.len(), 6, "{stores:?}");
+        for (n, (_, args)) in stores.iter().enumerate() {
+            // `dx.op.storeOutput.f32` takes the opcode first, then
+            // `(id, vertex, column, value)`: six writes of 1/3 to output
+            // ids 0 and 1, columns 0, 1 and 2 of each.
+            assert_eq!(&args[1..], &[ids[n / 3], zero, columns[n % 3], third]);
+        }
+        assert_eq!(s.outputs.len(), 2);
+        assert!(s.outputs.iter().all(|e| e.interp == 1 && e.usage == 0x7));
+        s.m.terminate(s.entry, Term::Ret);
+        let with = s.finish();
+        bary.set(None);
+        let sig = outputs(&with);
+        assert_eq!(sig.len(), 2, "{sig:?}");
+        assert!(sig.iter().all(|e| e.name == "BARY" && e.kind == 0 && e.comp == 9
+            && e.col == 0 && e.cols == 3));
+        assert_eq!(sig.iter().map(|e| e.index).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(sig.iter().map(|e| e.row.unwrap()).collect::<Vec<_>>(), [28, 29]);
+
+        // With support, the same empty vertex shader has no such outputs.
+        bary.set(Some(true));
+        let mut empty = Shader::new(false);
+        empty.m.terminate(empty.entry, Term::Ret);
+        let without = empty.finish();
+        bary.set(None);
+        assert_eq!(outputs(&without).len(), 0);
+    }
+
+    /// The two new elements are appended: the program's own output keeps its
+    /// id, register and interpolation, and its input side is untouched.
+    #[test]
+    fn bary_outputs_do_not_move_existing_outputs() {
+        let bary = &super::super::lower::TEST_BARYCENTRICS;
+        bary.set(Some(true));
+        let plain = outputs(&vertex_with_an_output().finish());
+        bary.set(Some(false));
+        let emulated = outputs(&vertex_with_an_output().finish());
+        bary.set(None);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(emulated.len(), 3);
+        assert_eq!(emulated[0], plain[0]);
+        // `signature` reads only what ISG1/OSG1 carries: interpolation and
+        // usage live in PSV0 and are checked in the test above instead.
+        for (n, e) in emulated[1..].iter().enumerate() {
+            assert_eq!(
+                (
+                    e.name.as_str(),
+                    e.index,
+                    e.kind,
+                    e.comp,
+                    e.row,
+                    e.col,
+                    e.cols
+                ),
+                ("BARY", n as u32, 0, 9, Some(28 + n as u32), 0, 3)
+            );
+        }
     }
 }
