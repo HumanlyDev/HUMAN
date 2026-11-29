@@ -147,7 +147,9 @@ pub(crate) fn vertex_shader(
                 kind: 0,
                 comp: 9,
                 interp: 1, // constant, like the per-primitive outputs
-                row: Some(first_row + index),
+                // The same register the pixel shader's input is declared at
+                // ([`super::container::host_elements`]).
+                row: Some(28 + index),
                 col: 0,
                 cols: 3,
                 usage: 0x7,

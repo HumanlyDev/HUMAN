@@ -34,7 +34,6 @@ pub(crate) fn host_elements(elements: &[SigElement]) -> Vec<SigElement> {
     if super::lower::host_barycentrics() {
         return elements.to_vec();
     }
-    let mut free = elements.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
     elements
         .iter()
         .map(|e| {
@@ -47,11 +46,14 @@ pub(crate) fn host_elements(elements: &[SigElement]) -> Vec<SigElement> {
             // A plain semantic needs a register; the system value had none.
             // Keep `index`: two barycentric modes use indices 0 and 1 and
             // must not become the same host semantic.
-            e.row = Some(free);
-            free += 1;
-            // The vertex shader writes the weights as a constant, and D3D12
-            // refuses a pipeline whose vertex output and pixel input ask for
-            // different interpolation of the same semantic.
+            // vkd3d checks that a pixel input and the vertex output it links
+            // to name the same register, so the weights go to a register no
+            // other element of either stage is packed at (28, 29: the host's
+            // pixel inputs stop well below 32).
+            e.row = Some(28 + e.index);
+            // The fallback's vertex shader writes the same weight at every
+            // vertex; declare it constant so the pixel stage reads that
+            // value without interpolating the three identical values.
             e.interp = 1;
             e
         })

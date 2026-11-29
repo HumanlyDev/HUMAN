@@ -647,6 +647,15 @@ impl Shader {
             self.outputs.clear();
             self.prims.clear();
         }
+        // The signatures the host sees. A barycentrics element that had to
+        // become a plain interpolant must be changed in the DXIL metadata as
+        // well as in ISG1/OSG1: dxil-spirv reads the module's signature
+        // metadata, and a `SV_Barycentrics` there makes it emit the
+        // FragmentBarycentricKHR capability, which vkd3d refuses on a host
+        // without that feature, whatever the container's parts say.
+        let inputs = container::host_elements(&self.inputs);
+        let outputs = container::host_elements(&self.outputs);
+        let prims = container::host_elements(&self.prims);
         let shift = self.space_shift();
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
@@ -916,9 +925,9 @@ impl Shader {
         }
 
         let sigs = if graphics {
-            let ins = self.signature_md(self.inputs.clone());
-            let outs = self.signature_md(self.outputs.clone());
-            let prims = self.signature_md(self.prims.clone());
+            let ins = self.signature_md(inputs.clone());
+            let outs = self.signature_md(outputs.clone());
+            let prims = self.signature_md(prims.clone());
             Some(self.m.md_node(vec![ins, outs, prims]))
         } else {
             None
@@ -1058,12 +1067,7 @@ impl Shader {
             features |= 0x1000_0000;
         }
         let sfi0 = features.to_le_bytes();
-        // Declare what the host can link: an element the translator had to
-        // turn into a plain interpolant must be the same in the signature
-        // and in the pipeline state the validator compares it with.
-        let inputs = container::host_elements(&self.inputs);
-        let outputs = container::host_elements(&self.outputs);
-        let prims = container::host_elements(&self.prims);
+        // The same host signatures the DXIL metadata above declares.
         let isg1 = container::signature(&inputs, true);
         let osg1 = container::signature(&outputs, false);
         let flag = if self.pixel {
