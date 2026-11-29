@@ -1598,7 +1598,18 @@ impl<'a> Lower<'a> {
                 s.lds_dwords += 1;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
-                s.wave_size = Some(wave);
+                // A host whose waves are 64 lanes cannot run a program that
+                // asks for 32: it refuses the pipeline (vkd3d:
+                // "Required WaveSize range [32, 32], but supported range is
+                // [64, 64]"). Such a program is left without a wave size, so
+                // the host runs it in a wave of 64, which holds two console
+                // waves; lane code that stays inside one console wave keeps
+                // its meaning when the emitter masks by the console width.
+                if wave == 32 && host_max_wave() == 64 {
+                    s.wave_size = None;
+                } else {
+                    s.wave_size = Some(wave);
+                }
             }
         }
         // The title's barriers a thread of the group may never reach, which
