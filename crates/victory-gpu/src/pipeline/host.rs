@@ -825,6 +825,8 @@ impl HostPipeline {
                         expanded = f.expanded,
                         layout = ?f.layout,
                         %state,
+                        vs_out = ?dxil_semantics(&vertex.dxil),
+                        ps_in = ?dxil_semantics(&code_bytes(&code(1))),
                         "host mesh fallback pipeline refused"
                     );
                     host.log_messages();
@@ -1229,6 +1231,31 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     }
     // SAFETY: a translation's own bytes, alive while its shader is.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+}
+
+/// The semantic names and system values a DXIL container names, for a
+/// refused pipeline that has to say how a vertex shader's outputs and a
+/// pixel shader's inputs meet. Signature names are plain ASCII in the
+/// container, so this reads them out without a container parser.
+fn dxil_semantics(dxil: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut run = String::new();
+    for &b in dxil {
+        if b.is_ascii_graphic() {
+            run.push(b as char);
+            continue;
+        }
+        let name = run.len() >= 4
+            && (run.starts_with("SV_")
+                || run
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'));
+        if name && !out.iter().any(|s| s == &run) {
+            out.push(run.clone());
+        }
+        run.clear();
+    }
+    out
 }
 
 fn root_signature(
