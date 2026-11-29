@@ -1038,7 +1038,11 @@ impl Shader {
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
         }
-        if self.flags & flags::BARYCENTRICS != 0 {
+        // A host without barycentrics gets the element as a plain `BARY`
+        // interpolant ([`container::host_elements`]), so the feature must not
+        // be declared either: a driver that reads the flag refuses the shader
+        // before it looks at the signature.
+        if self.flags & flags::BARYCENTRICS != 0 && super::lower::host_barycentrics() {
             features |= 0x2_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
