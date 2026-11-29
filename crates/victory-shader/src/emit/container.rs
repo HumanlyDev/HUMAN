@@ -49,6 +49,10 @@ pub(crate) fn host_elements(elements: &[SigElement]) -> Vec<SigElement> {
             // must not become the same host semantic.
             e.row = Some(free);
             free += 1;
+            // The vertex shader writes the weights as a constant, and D3D12
+            // refuses a pipeline whose vertex output and pixel input ask for
+            // different interpolation of the same semantic.
+            e.interp = 1;
             e
         })
         .collect()
