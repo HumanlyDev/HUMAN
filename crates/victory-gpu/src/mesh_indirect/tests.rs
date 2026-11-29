@@ -113,6 +113,13 @@ fn run(
         uav,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     );
+    let budget = buffer(
+        device,
+        D3D12_HEAP_TYPE_DEFAULT,
+        256,
+        uav,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
     let readback = buffer(
         device,
         D3D12_HEAP_TYPE_READBACK,
@@ -155,6 +162,7 @@ fn run(
             base,
             count.map(|_| base + count_at as u64),
             commands,
+            budget.GetGPUVirtualAddress(),
         );
         list.ResourceBarrier(&[transition(
             &out,

@@ -3696,6 +3696,11 @@ impl State {
         if records == 0 {
             return true;
         }
+        // The pass notes the groups it found in the list's budget buffer,
+        // where `host.rs` reads them once the list has run.
+        let Some(budget) = list.budget() else {
+            return false;
+        };
         let regions = crate::mesh_indirect::regions(&f.layout);
         let draws = (u64::from(records) * u64::from(COMPUTE_STRIDE)).next_multiple_of(256);
         let commands_len = draws + u64::from(records) * u64::from(draw_stride(f.expanded));
@@ -3751,7 +3756,7 @@ impl State {
             // SAFETY: an open list and live buffers.
             unsafe { l.ResourceBarrier(&first) };
         }
-        crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu);
+        crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, budget);
         // SAFETY: an open list and a live buffer.
         unsafe { l.ResourceBarrier(&[transition(commands_buffer, uav, argument)]) };
         // The pass replaced the compute root signature and pipeline.
@@ -4633,10 +4638,14 @@ impl State {
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
-            // A clamp earlier in the list left the arguments readable as
-            // indirect arguments: bring them back to COMMON so this pass
-            // can read them as a UAV.
-            list.indirect_common(&args.buffer);
+            // The fallback's argument pass reads the title's records from
+            // their host copy, so bring both that copy and the count up to
+            // date as the generic indirect path does (the ranges a shader
+            // wrote on the card are left alone by the refresh).
+            args.refresh(list, arguments, len);
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+            }
             let count = counter.as_ref().map(|(s, at)| s.gpu(*at));
             let ran =
                 self.indirect_mesh_fallback(list, p, f, (args.gpu(arguments), stride, max), count);

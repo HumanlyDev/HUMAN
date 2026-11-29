@@ -40,7 +40,7 @@ pub(crate) const fn draw_stride(expanded: bool) -> u32 {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), UAV(u0), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
 cbuffer Plan : register(b0) {
     uint records; uint stride; uint counted; uint capacity;
     uint vertex_bytes; uint primitives; uint prim_bytes; uint expanded;
@@ -50,6 +50,11 @@ cbuffer Plan : register(b0) {
 RWByteAddressBuffer args : register(u0);
 RWByteAddressBuffer count : register(u1);
 RWByteAddressBuffer commands : register(u2);
+// The list's budget buffer: words 4 and 8 hold the largest group count a
+// record asked for and all the groups asked for (`host.rs` reads them), as
+// the argument clamp of `indirect.rs` writes for records it bounds. This
+// pass bypasses that clamp, so it must note its own records there.
+RWByteAddressBuffer budget : register(u3);
 uint2 at(uint2 base, uint offset) {
     uint lo = base.x + offset;
     return uint2(lo, base.y + (lo < base.x ? 1u : 0u));
@@ -60,10 +65,17 @@ void main() {
     uint n = counted != 0 ? min(count[0], records) : records;
     // Groups of the records so far: where the next record's output starts.
     uint used = 0;
+    uint largest = 0;
+    uint all = 0;
     for (uint i = 0; i < records; i++) {
-        uint g = i < n ? args[i * stride] : 0u;
+        uint asked = i < n ? args[i * stride] : 0u;
+        uint g = asked;
         if (g > capacity - used) {
             g = 0;
+        }
+        if (i < n) {
+            largest = max(largest, min(asked, 1u << 24));
+            all = min(all + min(asked, 1u << 24), 0xffffffffu);
         }
         uint c = i * 40;
         commands.Store2(c, at(vertices, used * vertex_bytes));
@@ -80,6 +92,11 @@ void main() {
             commands.Store(d + 24, 0);
         }
         used += g;
+    }
+    if (records > 0) {
+        uint was;
+        budget.InterlockedMax(4, largest, was);
+        budget.InterlockedAdd(8, all, was);
     }
 }
 "#;
@@ -169,7 +186,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Convert> {
 /// `[RootSignature]`: Wine's compiler does not embed a signature that
 /// `CreateRootSignature` accepts whole.
 fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
-    let mut params = [D3D12_ROOT_PARAMETER1::default(); 4];
+    let mut params = [D3D12_ROOT_PARAMETER1::default(); 5];
     params[0] = D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -372,6 +389,7 @@ pub(crate) fn record(
     args: u64,
     count: Option<u64>,
     commands: u64,
+    budget: u64,
 ) {
     // SAFETY: an open list; our root signature and pipeline, and buffers
     // the caller's list keeps alive.
@@ -382,6 +400,7 @@ pub(crate) fn record(
         list.SetComputeRootUnorderedAccessView(1, args);
         list.SetComputeRootUnorderedAccessView(2, count.unwrap_or(args));
         list.SetComputeRootUnorderedAccessView(3, commands);
+        list.SetComputeRootUnorderedAccessView(4, budget);
         list.Dispatch(1, 1, 1);
     }
 }
