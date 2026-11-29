@@ -1165,10 +1165,47 @@ fn ticket_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what
+/// it writes for the console's own hardware, and whether the host has pixel
+/// barycentrics. A translation made for one host must not be served on one
+/// that differs in any of them.
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(host_barycentrics()),
+    ]
+}
+
+/// Whether the host can run pixel shaders that read `SV_Barycentrics`. True
+/// until a host says otherwise ([`set_host_barycentrics`]): without a device
+/// query, translations keep the console's system value.
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Tells the translator whether the host supports pixel-shader barycentrics.
+/// On one that does not, the console's element is declared as an ordinary
+/// `BARY` interpolant instead ([`super::container`]), written by the
+/// fallback's vertex shader ([`super::mesh_vs`]).
+pub fn set_host_barycentrics(supported: bool) {
+    HOST_BARYCENTRICS.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_barycentrics`], for its thread only, as
+    /// [`TEST_RDNA`] is for [`host_rdna`].
+    pub(super) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether translated pixel shaders may use `SV_Barycentrics`.
+pub(super) fn host_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BARYCENTRICS.get() {
+        return on;
+    }
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

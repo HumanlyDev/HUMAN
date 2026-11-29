@@ -1054,19 +1054,25 @@ impl Shader {
             features |= 0x1000_0000;
         }
         let sfi0 = features.to_le_bytes();
-        let isg1 = container::signature(&self.inputs, true);
-        let osg1 = container::signature(&self.outputs, false);
+        // Declare what the host can link: an element the translator had to
+        // turn into a plain interpolant must be the same in the signature
+        // and in the pipeline state the validator compares it with.
+        let inputs = container::host_elements(&self.inputs);
+        let outputs = container::host_elements(&self.outputs);
+        let prims = container::host_elements(&self.prims);
+        let isg1 = container::signature(&inputs, true);
+        let osg1 = container::signature(&outputs, false);
         let flag = if self.pixel {
-            self.outputs.iter().any(|o| (17..=19).contains(&o.kind))
+            outputs.iter().any(|o| (17..=19).contains(&o.kind))
         } else {
-            self.outputs.iter().any(|o| o.kind == 3)
+            outputs.iter().any(|o| o.kind == 3)
         };
         let psv0 = container::psv(&Psv {
             stage: kind as u8,
             flag: flag && self.threads.is_none(),
-            inputs: &self.inputs,
-            outputs: &self.outputs,
-            prims: &self.prims,
+            inputs: &inputs,
+            outputs: &outputs,
+            prims: &prims,
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
@@ -1074,7 +1080,7 @@ impl Shader {
             wave_size: self.wave_size,
         });
         let hash = [0u8; 20];
-        let psg1 = container::signature(&self.prims, false);
+        let psg1 = container::signature(&prims, false);
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
         if self.mesh.is_some() {

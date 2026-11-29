@@ -107,6 +107,9 @@ fn build() -> [u8; 32] {
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    // Every value the translator uses is in the key, including the last
+    // one: a translation made with barycentrics must not be served on a
+    // host that has none (and the other way round).
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }

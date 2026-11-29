@@ -253,6 +253,32 @@ fn fallback_vs_with(layout: &MeshLayout, prims: bool) -> HostShader {
     vs
 }
 
+/// A host without barycentrics has the fallback's vertex shader write
+/// `BARY` as a plain interpolant, so the pixel stage's matching input
+/// links and the draw runs.
+#[test]
+fn fallback_vs_writes_a_plain_bary() {
+    lower::TEST_BARYCENTRICS.set(Some(false));
+    let layout = MeshLayout {
+        threads: 3,
+        max_vertices: 3,
+        max_primitives: 1,
+        vertex_dwords: 8,
+        primitive_dwords: 0,
+    };
+    let vs = fallback_vs(&layout);
+    let c = crate::dxbc::Container::parse(&vs.dxil).unwrap();
+    let outputs = super::signature(c.part(crate::dxbc::FourCC::OSG1).unwrap().data).unwrap();
+    let bary: Vec<_> = outputs.iter().filter(|e| e.name == "BARY").collect();
+    assert_eq!(bary.len(), 2, "{outputs:?}");
+    assert_eq!(
+        bary.iter().map(|e| e.index).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert!(bary.iter().all(|e| e.kind == 0 && e.comp == 9 && e.cols == 3), "{bary:?}");
+    lower::TEST_BARYCENTRICS.set(None);
+}
+
 /// A pixel shader writing `TEXCOORD0` to target 0 or, with `prims`,
 /// (`TEXCOORD0.xy`, `COLOR0.xy`): `COLOR0` a constant input after the
 /// vertex outputs, linked to the per-primitive output by its semantic.

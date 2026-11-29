@@ -125,6 +125,36 @@ pub(crate) fn vertex_shader(
     }
     let mut all: Vec<SigElement> = outputs.to_vec();
     all.append(&mut placed);
+    // A host without barycentrics has the pixel shader's element declared
+    // as a plain `BARY` input ([`super::container`]), which no mesh output
+    // supplies. Write the same weights at every vertex so the stages link
+    // and the draw runs. shortcut: one third of each weight, not the real
+    // per-corner barycentrics (expanded draws are the next step).
+    if !super::lower::host_barycentrics() {
+        let first_row = all.iter().filter_map(|o| o.row).map(|r| r + 1).max().unwrap_or(0);
+        let third = s.m.f32((1.0f32 / 3.0).to_bits());
+        // Two barycentric modes are two elements (indices 0 and 1); write
+        // both, even when the pixel shader reads only one.
+        for index in 0..2u32 {
+            let id = all.len() as u32;
+            for col in 0..3u8 {
+                let args = [s.m.i32(id), s.m.i32(0), s.m.i8(col), third];
+                s.op(e, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+            }
+            all.push(SigElement {
+                name: "BARY".into(),
+                index,
+                kind: 0,
+                comp: 9,
+                interp: 1, // constant, like the per-primitive outputs
+                row: Some(first_row + index),
+                col: 0,
+                cols: 3,
+                usage: 0x7,
+                half: false,
+            });
+        }
+    }
     s.outputs = all
         .into_iter()
         .map(|mut el| {

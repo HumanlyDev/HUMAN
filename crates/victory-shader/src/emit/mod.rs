@@ -121,7 +121,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_barycentrics, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MESH_COMPUTE_SPACES, MESH_OUT_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY,
@@ -3243,6 +3243,27 @@ mod barycentric_tests {
         let rw: Vec<u8> = (0..2).map(|k| isg1[8 + 32 * k + 25]).collect();
         assert!(rw.contains(&0b110), "{rw:?}");
         validate(&shader);
+    }
+
+    /// On a host without barycentrics the same element is an ordinary
+    /// interpolant: the pixel code still reads its y and z, but no stage
+    /// asks the host for `SV_Barycentrics`.
+    #[test]
+    fn barycentrics_without_host_support_are_a_plain_interpolant() {
+        lower::TEST_BARYCENTRICS.set(Some(false));
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let shader = pixel(&words, PERSP_CENTER).unwrap();
+        let (_, inputs) = parts(&shader);
+        let bary: Vec<_> = inputs.iter().filter(|e| e.name == "BARY").collect();
+        assert_eq!(bary.len(), 1, "{inputs:?}");
+        assert_eq!(
+            (bary[0].kind, bary[0].index, bary[0].comp, bary[0].cols),
+            (0, 0, 9, 3)
+        );
+        assert!(bary[0].row.is_some(), "{inputs:?}");
+        assert_eq!(lower::host_settings()[4], 0);
+        lower::TEST_BARYCENTRICS.set(None);
     }
 
     /// Two kinds of barycentrics read directly: one element per mode.
