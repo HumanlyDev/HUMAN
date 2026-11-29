@@ -2280,20 +2280,21 @@ impl State {
     /// Whether a graphics draw is a one-shot texture compositor / decoration
     /// bake whose bindless texture inputs must be flushed and up to date
     /// before recording the draw. Matches known bake pixel/geometry shaders
-    /// and structurally detects depth-less 4+ MRT square atlas bakes
-    /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
-    /// bake `neutral()` or `null` stand-ins into permanent ped textures.
+    /// and structurally detects depth-less 2+ MRT square atlas bakes
+    /// (`>= 512x512`, power-of-two) so unseen NPC/head/clothing shader
+    /// permutations never bake `neutral()` or `null` stand-ins into
+    /// permanent ped textures.
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
         if p.is_bake_shader {
             return true;
         }
         self.depth == 0
-            && self.targets.len() >= 4
+            && self.targets.len() >= 2
             && self
                 .targets
                 .first()
                 .and_then(|&t| crate::resource::texture_kind(t as This))
-                .is_some_and(|(w, h, _)| w >= 512 && w == u64::from(h))
+                .is_some_and(|(w, h, _)| w >= 512 && w == u64::from(h) && w.is_power_of_two())
     }
 
     /// Runs the pass that uploads textures picked by index
@@ -2574,10 +2575,13 @@ impl State {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
         }
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let mut refused = 0;
-        // Room again: the slots held back while the card was full are due
-        // now (`full_card_pass`).
-        if room {
+        const BAKE_OVER_ROOM_BYTES: u64 = 64 << 20;
+        let mut bake_over_room = 0u64;
+        // Room again (or a synchronous bake pass): the slots held back while
+        // the card was full are due now (`full_card_pass`).
+        if room || required {
             host.texture_slots_room(frame);
         }
         // Slots whose texture's memory the runtime mapped, unmapped or
@@ -2599,7 +2603,6 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
@@ -2802,7 +2805,9 @@ impl State {
             if !room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                let bake_emergency = required && bake_over_room < BAKE_OVER_ROOM_BYTES;
+                if !has_its_texture && !bake_emergency {
+                    served = false;
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -2817,13 +2822,15 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
+                if has_its_texture {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
+                    }
                 }
             }
             // Gate new host texture creation / staging on commit reserve after
@@ -3044,6 +3051,9 @@ impl State {
             };
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
+            if !room && required {
+                bake_over_room = bake_over_room.saturating_add(bytes);
+            }
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
