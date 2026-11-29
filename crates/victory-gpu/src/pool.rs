@@ -44,20 +44,14 @@ static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
-    let limited = crate::residency::limited_host_ram();
-    let mut limit = spares(memory, crate::host::keep_freed() && !pressure);
-    if limited {
-        limit = limit.min(4);
-    }
+    let limit = spares(memory, crate::host::keep_freed() && !pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let staging_limit = if crate::residency::critical_commit() {
         0
     } else if pressure {
         1
-    } else if limited {
-        2
     } else {
-        limit.min(STAGING_KEPT)
+        limit
     };
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
     let tick = now();

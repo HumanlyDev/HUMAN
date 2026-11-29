@@ -1053,7 +1053,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
         }
         for a in st.bools.support(g) {
             match a {
-                Atom::Opaque(..) | Atom::Constant(_) => return true,
+                Atom::Opaque(_) | Atom::Constant(_) => return true,
                 Atom::Phi(id) if joins.insert(id) => {
                     if let Some(edges) = st.phi_masks.get(&id) {
                         work.extend(edges.iter().copied());
@@ -2241,7 +2241,7 @@ impl<'a> Lower<'a> {
             .op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[sum]);
         let mut r_lo = self.s.m.extract(c, split, 0);
         let mut r_hi = self.s.m.extract(c, split, 1);
-        if !self.local && self.exchange.as_ref().is_some_and(|e| !e.1) {
+        if self.exchange.is_some() {
             if !self.all_lanes(self.cur_ir) {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
@@ -3798,7 +3798,7 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if (host_rdna() & super::rdna::MAX_MIN != 0) || super::fast_float() {
+        if host_rdna() & super::rdna::MAX_MIN != 0 {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -3975,9 +3975,7 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
-        if (host_rdna() & super::rdna::FRACT != 0)
-            && below_one == f32::from_bits(0x3F7F_FFFF)
-        {
+        if host_rdna() & super::rdna::FRACT != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
             return r;
         }
         let limit = self.s.m.f32(threshold.to_bits());
@@ -4029,7 +4027,7 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if (host_rdna() & super::rdna::LEGACY != 0) || super::fast_float() {
+        if host_rdna() & super::rdna::LEGACY != 0 {
             let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
@@ -4131,8 +4129,8 @@ impl<'a> Lower<'a> {
             Atom::Quad(_) => Ok(self.s.m.bool(true)),
             // With console lanes, a mask held as a number is the console's:
             // the lane tests its own bit.
-            Atom::Opaque(v, hi) if self.console_lanes => {
-                let hi = match hi.or_else(|| self.pair_high(v)) {
+            Atom::Opaque(v) if self.console_lanes => {
+                let hi = match self.pair_high(v) {
                     Some(h) => Some(self.get(h)?),
                     None => None,
                 };
@@ -4150,7 +4148,7 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.i32((k >> 32) as u32);
                 Ok(self.lane_bit(at, lo, Some(hi)))
             }
-            Atom::Opaque(..) => Err("an opaque lane mask"),
+            Atom::Opaque(_) => Err("an opaque lane mask"),
             Atom::Constant(_) => Err("a constant lane mask"),
         }
     }
@@ -8445,16 +8443,12 @@ impl<'a> Lower<'a> {
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = if name != "v_mad_legacy_f32" && super::fast_float() {
-                    self.fmad(a, bb, cc)
+                let m = if name == "v_mad_legacy_f32" {
+                    self.legacy_mul(a, bb)
                 } else {
-                    let m = if name == "v_mad_legacy_f32" {
-                        self.legacy_mul(a, bb)
-                    } else {
-                        self.s.m.bin(c, Bin::Mul, a, bb)
-                    };
-                    self.s.m.bin(c, Bin::Add, m, cc)
+                    self.s.m.bin(c, Bin::Mul, a, bb)
                 };
+                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
@@ -12210,9 +12204,6 @@ impl<'a> Lower<'a> {
     /// into black blobs with coloured fringes in the sky and on faces.
     fn scrub_nan(&mut self, f: V) -> V {
         if !nan_scrub() {
-            return f;
-        }
-        if self.s.m.bounded(f, 12).is_some() {
             return f;
         }
         // |f| >= inf, unordered: true for NaN and +/-inf alike.

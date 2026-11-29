@@ -528,7 +528,7 @@ pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 8 } else { 64 };
+        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
 }
@@ -3779,10 +3779,8 @@ mod fps;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod textbox;
-mod ui_renderer;
 mod place;
 mod send;
-mod settings_menu;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -8876,10 +8874,6 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
-    upscaler: Option<crate::upscaler::UpscalePass>,
-    ui: Option<ui_renderer::UiRenderer>,
-    display: crate::display::DisplayController,
-    menu: settings_menu::SettingsMenu,
     fps: fps::FpsOverlay,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
@@ -9241,7 +9235,7 @@ impl Host {
             };
             format
         };
-        let (src_width, src_height) = match planes {
+        let (width, height) = match planes {
             Some((_, _, _, _, over_w, over_h)) => {
                 ((desc.Width as u32).max(over_w), desc.Height.max(over_h))
             }
@@ -9249,7 +9243,7 @@ impl Host {
         };
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
-            *presenter = match self.presenter(src_width, src_height, format) {
+            *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "no swap chain");
@@ -9259,21 +9253,6 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
-        if let Some(pending) = p.menu.update(p.hwnd, (p.width, p.height), &p.display) {
-            settle_now(WHY_SYNC);
-            let s = &pending.settings;
-            let (new_w, new_h) = p.display.apply(
-                p.hwnd,
-                &p.swap_chain,
-                format,
-                s.display_mode,
-                s.output_width,
-                s.output_height,
-                s.refresh_rate_hz,
-            );
-            let _ = (new_w, new_h);
-        }
-        let (width, height) = p.display.active_output;
         if planes.is_some() && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -9414,65 +9393,7 @@ impl Host {
             } else {
                 false
             };
-            let active_settings = crate::settings::current();
-            let need_upscale_pass = !composed
-                && ((src_width, src_height) != (width, height)
-                    || active_settings.built_in_aa_enabled()
-                    || (active_settings.uses_sharpness() && active_settings.sharpness > 0))
-                && crate::compose::view(&desc).is_some()
-                && p.upscaler.as_mut().is_some_and(|u| u.ensure_format(self, format).is_ok());
-
-            let upscaled = if need_upscale_pass {
-                if let (Some(upscaler), Some(src_fmt)) = (p.upscaler.as_mut(), crate::compose::view(&desc)) {
-                    if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
-                        list.ResourceBarrier(&[
-                            transition(texture, state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-                            transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET),
-                        ]);
-                    } else {
-                        list.ResourceBarrier(&[transition(
-                            &back,
-                            D3D12_RESOURCE_STATE_PRESENT,
-                            D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        )]);
-                    }
-                    let up_slot = slot.map_or(0, |i| i + 1);
-                    let ok = upscaler
-                        .record(
-                            self,
-                            up_slot,
-                            list,
-                            texture,
-                            src_fmt,
-                            (src_width, src_height),
-                            &back,
-                            (width, height),
-                            &active_settings,
-                        )
-                        .is_ok();
-                    let mut post_up = Vec::with_capacity(2);
-                    if state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
-                        post_up.push(transition(
-                            texture,
-                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                            state,
-                        ));
-                    }
-                    post_up.push(transition(
-                        &back,
-                        D3D12_RESOURCE_STATE_RENDER_TARGET,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    ));
-                    list.ResourceBarrier(&post_up);
-                    ok
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            if !composed && !upscaled {
+            if !composed {
                 let mut pre = Vec::with_capacity(2);
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                     pre.push(transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE));
@@ -9488,7 +9409,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| {
-                    if composed || upscaled {
+                    if composed {
                         list.ResourceBarrier(&[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -9507,49 +9428,23 @@ impl Host {
                 })
                 .flatten();
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() || composed || upscaled {
+            let probe = if slot.is_some() || composed {
                 None
             } else {
                 crate::capture::probe(&self.device, list, texture)
             };
             #[cfg(feature = "diagnostics")]
-            let watched = if composed || upscaled {
+            let watched = if composed {
                 None
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            let ui_active = p.fps.is_visible() || p.menu.is_visible();
-            if ui_active
-                && let Some(ui) = p.ui.as_mut()
-                && ui.ensure_format(self, format).is_ok()
-            {
-                ui.begin_frame(slot.map_or(0, |i| i + 1));
-                list.ResourceBarrier(&[transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                let snapped = ui.snapshot_backdrop(self, list, &back, (width, height), format);
-                list.ResourceBarrier(&[transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                )]);
-                if snapped {
-                    p.fps.draw(self, list, ui, &back, (width, height));
-                    p.menu.draw(self, list, ui, &back, (width, height), &p.display);
-                }
-                list.ResourceBarrier(&[transition(
-                    &back,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                )]);
-            }
+            p.fps.draw(self, copy, &back, (width, height), format);
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
-            if composed || upscaled {
+            if composed {
                 list.ResourceBarrier(&[transition(
                     &back,
                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -9612,25 +9507,17 @@ impl Host {
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
-        crate::settings::init();
-        let initial_settings = crate::settings::current();
-        let mut display = crate::display::DisplayController::new((width, height));
-        let ((target_w, target_h), target_hz) = display.resolve_target(
-            initial_settings.output_width,
-            initial_settings.output_height,
-            initial_settings.refresh_rate_hz,
-        );
-        let (hwnd, adopted) = match title_window() {
-            Some(hwnd) => (hwnd, true),
-            None => (window(target_w, target_h)?, false),
+        let hwnd = match title_window() {
+            Some(hwnd) => hwnd,
+            None => window(width, height)?,
         };
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: target_w,
-                Height: target_h,
+                Width: width,
+                Height: height,
                 Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
@@ -9644,42 +9531,20 @@ impl Host {
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
-            if adopted && initial_settings.display_mode == crate::settings::DisplayMode::Windowed {
-                display.active_mode = initial_settings.display_mode;
-                display.active_output = (target_w, target_h);
-                display.active_refresh_hz = target_hz;
-            } else {
-                display.apply(
-                    hwnd,
-                    &swap_chain,
-                    format,
-                    initial_settings.display_mode,
-                    initial_settings.output_width,
-                    initial_settings.output_height,
-                    initial_settings.refresh_rate_hz,
-                );
-            }
             let copy = self.new_list()?;
             copy.close();
-            let gpu = crate::upscaler::detect_gpu(self.adapter.as_ref());
-            let upscaler = crate::upscaler::UpscalePass::new(self, format).ok();
-            let ui = ui_renderer::UiRenderer::new(self, format).ok();
-            tracing::info!(width = target_w, height = target_h, format = format.0, "presenting to a window");
+            tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
-                width: target_w,
-                height: target_h,
+                width,
+                height,
                 format,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
-                upscaler,
-                ui,
-                display,
-                menu: settings_menu::SettingsMenu::new(gpu),
                 fps: fps::FpsOverlay::new(),
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),

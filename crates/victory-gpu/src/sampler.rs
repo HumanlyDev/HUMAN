@@ -60,9 +60,9 @@ impl Fields {
             AddressV: address_mode(self.address[1]),
             AddressW: address_mode(self.address[2]),
             MipLODBias: if self.bias.is_nan() {
-                crate::settings::effective_mip_lod_bias()
+                0.0
             } else {
-                (self.bias + crate::settings::effective_mip_lod_bias())
+                self.bias
                     .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
             },
             MaxAnisotropy: if aniso {

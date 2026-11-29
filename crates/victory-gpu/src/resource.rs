@@ -1242,13 +1242,13 @@ struct Hosted {
 /// (`VICTORY_TEXTURE_DROP_MIPS=N`; 0 by default) so lower-resolution
 /// textures fit in limited VRAM.
 pub(crate) fn drop_mips() -> u32 {
-    static ENV_DROP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let env_override = *ENV_DROP.get_or_init(|| {
+    static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DROP.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_DROP_MIPS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
-    });
-    env_override.unwrap_or_else(crate::settings::effective_drop_mips)
+            .unwrap_or(0)
+    })
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -2363,28 +2363,11 @@ pub(crate) fn placed_textures() -> u64 {
 /// resource and the state it leaves, if that is a change.
 #[cfg(windows)]
 pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u32)> {
-    use std::sync::atomic::Ordering::Relaxed;
     use windows::core::Interface;
-    if this.is_null() {
-        return None;
-    }
-    let r = resource(this);
-    if r.desc.dimension == BUFFER {
-        return None;
-    }
-    {
-        let guard = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((host, _)) = guard.as_ref() {
-            let now = crate::host::moment();
-            if r.host.used.load(Relaxed) != now {
-                r.host.used.store(now, Relaxed);
-            }
-            let before = host.state.swap(wanted, Relaxed);
-            return (before != wanted).then(|| (host.texture.as_raw(), before));
-        }
-    }
     let (host, _) = hosted(this, true)?;
-    let before = host.state.swap(wanted, Relaxed);
+    let before = host
+        .state
+        .swap(wanted, std::sync::atomic::Ordering::Relaxed);
     (before != wanted).then(|| (host.texture.as_raw(), before))
 }
 
@@ -2395,31 +2378,15 @@ pub(crate) fn host_transition(this: This, wanted: u32) -> Option<(*mut c_void, u
 pub(crate) fn host_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() {
         return None;
     }
-    let r = resource(this);
-    if r.desc.dimension == BUFFER {
-        return None;
-    }
-    {
-        let guard = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((host, _)) = guard.as_ref() {
-            let now = crate::host::moment();
-            if r.host.used.load(Relaxed) != now {
-                r.host.used.store(now, Relaxed);
-            }
-            // SAFETY: the resource holds the host copy until the title releases it
-            // (lists and slots that name the texture hold it past that), or until
-            // `let_go_idle` takes it: only from a texture the title fills, that no
-            // list and no slot holds and that nothing asked for in seconds (the
-            // asking just made is noted under the same lock).
-            return Some(unsafe { &*std::ptr::from_ref(&host.texture) });
-        }
-    }
     let (host, _) = hosted(this, true)?;
-    // SAFETY: as above.
+    // SAFETY: the resource holds the host copy until the title releases it
+    // (lists and slots that name the texture hold it past that), or until
+    // `let_go_idle` takes it: only from a texture the title fills, that no
+    // list and no slot holds and that nothing asked for in seconds (the
+    // asking just made is noted under the same lock).
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 

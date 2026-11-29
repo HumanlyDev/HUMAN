@@ -12,7 +12,7 @@ param(
     [string]$Console = 'series-s',
     [string]$Ambient = '0.8',
     [switch]$RayTracing,
-    [int]$RtLoopLimit = 128
+    [int]$RtLoopLimit = 96
 )
 
 if (-not (Test-Path $Exe)) {
@@ -59,14 +59,12 @@ $env:VICTORY_LEVELS_ON_DEMAND = '1'
 $env:VICTORY_AMBIENT_AIR = '1.5'
 $env:VICTORY_AMBIENT = $Ambient
 $env:VICTORY_NAN_SCRUB = '1'
-$env:VICTORY_WATER_LIGHT = '0'
-$env:VICTORY_WIDE_SPIN = '50'
 
 if ($RayTracing) {
     $env:VICTORY_RT_GI = '1'
     $env:VICTORY_BVH_BUILDER = '1'
-    $env:VICTORY_BVH_FENCES = '1'
-    $env:VICTORY_FAST_BVH = '0'
+    $env:VICTORY_BVH_FENCES = '0'
+    $env:VICTORY_FAST_BVH = '1'
     $env:VICTORY_RT_LOOP_LIMIT = "$RtLoopLimit"
     Remove-Item Env:VICTORY_BVH_MISS -ErrorAction SilentlyContinue
 } else {

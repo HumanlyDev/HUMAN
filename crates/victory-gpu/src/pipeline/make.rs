@@ -94,12 +94,6 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if shaders.iter().any(|s| s.skip_rt_non_gi) {
         return Some("non-GI reflection/shadow ray trace skipped under VICTORY_RT_GI");
     }
-    if !super::rt_gi::builder_enabled() {
-        let (hold, hold_all) = super::bvh_hold_mode();
-        if hold && shaders.iter().any(|s| s.walks_without_fallback(hold_all)) {
-            return Some("walks ray-tracing structures without BVH, left out");
-        }
-    }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
         let builder = super::rt_gi::builder_enabled();

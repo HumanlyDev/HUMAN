@@ -655,21 +655,13 @@ impl<'a> Lower<'a> {
         let sz = pick(self, ray.inverse, 0);
         let sx = self.s.m.bin(c, Bin::Mul, d[0], sz);
         let sy = self.s.m.bin(c, Bin::Mul, d[1], sz);
-        let fast = crate::emit::fast_float();
-        let neg_sx = fast.then(|| self.s.m.bin(c, Bin::Sub, fzero, sx));
-        let neg_sy = fast.then(|| self.s.m.bin(c, Bin::Sub, fzero, sy));
         let mut sheared = Vec::with_capacity(3);
         for r in p {
             let r = axes(self, r);
-            let (x, y) = if let (Some(nsx), Some(nsy)) = (neg_sx, neg_sy) {
-                (self.fmad(nsx, r[2], r[0]), self.fmad(nsy, r[2], r[1]))
-            } else {
-                let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
-                let x = self.s.m.bin(c, Bin::Sub, r[0], x);
-                let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
-                let y = self.s.m.bin(c, Bin::Sub, r[1], y);
-                (x, y)
-            };
+            let x = self.s.m.bin(c, Bin::Mul, sx, r[2]);
+            let x = self.s.m.bin(c, Bin::Sub, r[0], x);
+            let y = self.s.m.bin(c, Bin::Mul, sy, r[2]);
+            let y = self.s.m.bin(c, Bin::Sub, r[1], y);
             let z = self.s.m.bin(c, Bin::Mul, sz, r[2]);
             sheared.push((x, y, z));
         }
@@ -698,17 +690,11 @@ impl<'a> Lower<'a> {
         let inside = self.s.m.bin(c, Bin::Xor, outside, on);
         let det = self.s.m.bin(c, Bin::Add, v, w);
         let det = self.s.m.bin(c, Bin::Add, u, det);
-        let t = if fast {
-            let t = self.s.m.bin(c, Bin::Mul, u, az);
-            let t = self.fmad(v, bz, t);
-            self.fmad(w, cz, t)
-        } else {
-            let t = self.s.m.bin(c, Bin::Mul, u, az);
-            let t2 = self.s.m.bin(c, Bin::Mul, v, bz);
-            let t = self.s.m.bin(c, Bin::Add, t, t2);
-            let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
-            self.s.m.bin(c, Bin::Add, t, t2)
-        };
+        let t = self.s.m.bin(c, Bin::Mul, u, az);
+        let t2 = self.s.m.bin(c, Bin::Mul, v, bz);
+        let t = self.s.m.bin(c, Bin::Add, t, t2);
+        let t2 = self.s.m.bin(c, Bin::Mul, w, cz);
+        let t = self.s.m.bin(c, Bin::Add, t, t2);
         // The distance is not negative: the numerator has the
         // denominator's sign (or is 0). Ordered compares: a denominator
         // of 0 or a NaN is a miss.
