@@ -1242,13 +1242,13 @@ struct Hosted {
 /// (`VICTORY_TEXTURE_DROP_MIPS=N`; 0 by default) so lower-resolution
 /// textures fit in limited VRAM.
 pub(crate) fn drop_mips() -> u32 {
-    static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *DROP.get_or_init(|| {
+    static ENV_DROP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let env_override = *ENV_DROP.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_DROP_MIPS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0)
-    })
+    });
+    env_override.unwrap_or_else(crate::settings::effective_drop_mips)
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded

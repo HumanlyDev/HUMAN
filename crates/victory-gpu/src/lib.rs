@@ -31,6 +31,8 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+mod display;
+#[cfg(windows)]
 mod draw;
 pub mod dxgi;
 pub mod fence;
@@ -69,6 +71,8 @@ mod safecopy;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
+pub(crate) mod settings;
+#[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
@@ -89,6 +93,8 @@ pub mod timeline;
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
+#[cfg(windows)]
+mod upscaler;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
