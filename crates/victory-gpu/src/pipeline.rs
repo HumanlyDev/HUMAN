@@ -186,6 +186,8 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
+                #[cfg(feature = "diagnostics")]
+                tracing::info!(stage = self.stage, hash = %self.hash, "translating a shader");
                 let done = translate(&self.container);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -639,6 +641,25 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// The queue/watchdog line for the frame report.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn make_line() {
+    make::line();
+}
+
+/// Why `this` has no host pipeline, for a diagnostic that wants to name the
+/// category itself (an indirect execution vs an ordinary draw).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn drop_reason(this: This) -> Option<String> {
+    if this.is_null() {
+        return Some("no pipeline set".to_owned());
+    }
+    let p = pipeline(this);
+    skipped_shader(p)
+        .map(|hash| format!("skipped shader {hash}"))
+        .or_else(|| make::missing(&p.host))
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -695,15 +716,7 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
-    let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
-    } else {
-        let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
-    };
-    if let Some(why) = why {
+    if let Some(why) = drop_reason(this) {
         note_why(why);
     }
 }
@@ -746,7 +759,7 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = make::pending(shaders.clone(), graphics);
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]

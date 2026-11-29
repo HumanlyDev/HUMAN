@@ -4592,7 +4592,10 @@ impl State {
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
-            crate::pipeline::note_drop(self.pipeline as This);
+            why(&format!(
+                "no host pipeline ({})",
+                crate::pipeline::drop_reason(self.pipeline as This).unwrap_or_default()
+            ));
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256

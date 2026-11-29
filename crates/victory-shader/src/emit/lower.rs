@@ -4720,7 +4720,13 @@ impl<'a> Lower<'a> {
             118,
             &[flat],
         );
-        let wave = self.s.wave_size.expect("set with console lanes");
+        // A console wave32 program on a host of 64-lane waves is deliberately
+        // emitted without a wave size (see where `wave_size` is cleared): the
+        // host runs two console waves in one, and the lane layout here still
+        // wraps at the console's 32 lanes, as in `console_thread`. Using
+        // `expect` here panicked the translator on those programs, which took
+        // out every pipeline worker one after another.
+        let wave = self.s.wave_size.unwrap_or(32);
         let mask = self.s.m.i32(!(wave - 1));
         let base = self.s.m.bin(e, Bin::And, first, mask);
         let lane = self.lane_index();
