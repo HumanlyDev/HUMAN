@@ -162,7 +162,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // Only the group's own records are walked (one, clamped alone).
         uint before;
         budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
         while (before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {

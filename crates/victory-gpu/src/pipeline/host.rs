@@ -601,7 +601,7 @@ impl HostPipeline {
                             },
                             NumDescriptors: 1,
                             BaseShaderRegister: u32::from(slot),
-                            RegisterSpace: ROOT_CBV_SPACE,
+                            RegisterSpace: ROOT_CBV_SPACE + shift,
                             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                                 | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                             OffsetInDescriptorsFromTableStart: 0,
@@ -819,7 +819,14 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host mesh fallback pipeline refused");
+                    tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        expanded = f.expanded,
+                        layout = ?f.layout,
+                        %state,
+                        "host mesh fallback pipeline refused"
+                    );
                     host.log_messages();
                     return None;
                 }

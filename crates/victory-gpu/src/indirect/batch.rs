@@ -118,7 +118,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0 && n > 0) {
         uint before;
         budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
         while (before < BUDGET) {
             uint next = before;
             for (uint j = 0; j < n; j++) {

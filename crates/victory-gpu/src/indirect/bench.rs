@@ -138,7 +138,6 @@ bool over = false;
 if (cost > 0) {
     uint before;
     budget.InterlockedOr(0, 0, before);
-    [allow_uav_condition]
     while (before < BUDGET) {
         uint next = (BUDGET - before <= cost) ? BUDGET : (before + cost);
         uint prev;
