@@ -823,6 +823,25 @@ fn dropped(pipeline: usize) {
     }
 }
 
+/// Once per title pipeline: the render targets of a draw with no host
+/// pipeline. A missing pipeline on a full-screen pass shows up as a black
+/// frame even while the mesh fallbacks around it run; naming its targets
+/// tells which pass it was.
+#[cfg(feature = "diagnostics")]
+fn dropped_targets(pipeline: usize, targets: &[usize]) {
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&pipeline) {
+        return;
+    }
+    seen.push(pipeline);
+    tracing::warn!(
+        pipeline = format_args!("{pipeline:#x}"),
+        targets = ?targets.iter().map(|&t| format!("{t:#x}")).collect::<Vec<_>>(),
+        "a draw with no host pipeline: its render targets"
+    );
+}
+
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -1468,6 +1487,8 @@ impl State {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            #[cfg(feature = "diagnostics")]
+            dropped_targets(self.pipeline as usize, &self.targets);
             return false;
         };
         if p.compute || p.mesh != mesh {

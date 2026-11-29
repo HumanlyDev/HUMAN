@@ -976,8 +976,11 @@ impl HostPipeline {
                 &state,
             ),
         };
-        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
-            if depth_bounds {
+        // `stream` keeps the pipeline-state stream form needed by
+        // `DepthBoundsTestEnable`; the plain form is its fallback when the
+        // host's stream creation fails (vkd3d: E_INVALIDARG for some states).
+        let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str, stream: bool| {
+            if stream && depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
             }
             super::library::pipeline(
@@ -988,19 +991,49 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &name(rect_gs.as_ref()), true);
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            made = make(&desc, &name(None), true);
+        }
+        if made.is_err() && depth_bounds {
+            // The device says it supports depth bounds, but a stream PSO
+            // with subobject 21 is refused by some drivers. The title sets
+            // the bounds to the full range in the draws that use them, so
+            // dropping the test keeps them drawing (one full-screen pass
+            // less, but not a black screen).
+            tracing::warn!(?shaders, "host pipeline refused with depth bounds: retrying without them");
+            host.log_messages();
+            made = make(&desc, &name(rect_gs.as_ref()), false);
+        }
+        if made.is_err() && g.strip_cut.0 != 0 {
+            // Strip-cut is ignored for the triangle topologies we translate
+            // to, and a split value is refused alongside them by some hosts.
+            tracing::warn!(?shaders, "host pipeline refused with a strip cut: retrying without it");
+            host.log_messages();
+            desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE(0);
+            made = make(&desc, &name(rect_gs.as_ref()), false);
         }
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                tracing::warn!(
+                    error = %e,
+                    ?shaders,
+                    %state,
+                    depth_bounds,
+                    rectangles = rect_gs.is_some(),
+                    topology = g.topology.0,
+                    vs_out = ?dxil_semantics(&code_bytes(&code(0))),
+                    ps_in = ?dxil_semantics(&code_bytes(&code(1))),
+                    vs_sig = ?dxil_signature(&code_bytes(&code(0)), false),
+                    ps_sig = ?dxil_signature(&code_bytes(&code(1)), true),
+                    "host pipeline refused"
+                );
                 host.log_messages();
                 return None;
             }
