@@ -827,6 +827,8 @@ impl HostPipeline {
                         %state,
                         vs_out = ?dxil_semantics(&vertex.dxil),
                         ps_in = ?dxil_semantics(&code_bytes(&code(1))),
+                        vs_sig = ?dxil_signature(&vertex.dxil, false),
+                        ps_sig = ?dxil_signature(&code_bytes(&code(1)), true),
                         "host mesh fallback pipeline refused"
                     );
                     host.log_messages();
@@ -1237,6 +1239,48 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
 /// refused pipeline that has to say how a vertex shader's outputs and a
 /// pixel shader's inputs meet. Signature names are plain ASCII in the
 /// container, so this reads them out without a container parser.
+/// The declared rows of a DXIL container's output (`input` false) or input
+/// signature, each with the register, mask and system value D3D12 links on.
+fn dxil_signature(dxil: &[u8], input: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if dxil.len() < 32 || &dxil[0..4] != b"DXBC" {
+        return out;
+    }
+    let count = u32::from_le_bytes(dxil[28..32].try_into().unwrap_or([0; 4])) as usize;
+    for i in 0..count {
+        let at = 32 + i * 4;
+        let Some(bytes) = dxil.get(at..at + 4) else { break };
+        let off = u32::from_le_bytes(bytes.try_into().unwrap_or([0; 4])) as usize;
+        let Some(head) = dxil.get(off..off + 8) else { break };
+        let tag = &head[0..4];
+        if (input && tag != b"ISG1") || (!input && tag != b"OSG1") {
+            continue;
+        }
+        let size = u32::from_le_bytes(head[4..8].try_into().unwrap_or([0; 4])) as usize;
+        let Some(body) = dxil.get(off + 8..(off + 8 + size).min(dxil.len())) else { break };
+        let rows = u32::from_le_bytes(body[0..4].try_into().unwrap_or([0; 4])) as usize;
+        for k in 0..rows {
+            let Some(r) = body.get(4 + k * 32..4 + k * 32 + 32) else { break };
+            let word = |n: usize| u32::from_le_bytes(r[n..n + 4].try_into().unwrap_or([0; 4]));
+            let name_at = word(0) as usize;
+            let name = body
+                .get(name_at..)
+                .map(|b| b.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect::<String>())
+                .unwrap_or_default();
+            out.push(format!(
+                "{name}{} sys={} comp={} reg={} mask={:#04x} rw={:#04x}",
+                word(1),
+                word(2),
+                word(3),
+                word(4),
+                r[20],
+                r[21]
+            ));
+        }
+    }
+    out
+}
+
 fn dxil_semantics(dxil: &[u8]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut run = String::new();
