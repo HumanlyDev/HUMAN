@@ -9662,7 +9662,13 @@ impl Host {
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            return Some(match probe {
+                Some(b) => crate::capture::black(&b),
+                None => {
+                    crate::capture::unprobed();
+                    false
+                }
+            });
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }

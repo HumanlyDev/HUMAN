@@ -341,6 +341,29 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+        // Where a captured frame went white or black: sampled straight from
+        // the read-back, before the PNG is half-sized.
+        let (mut lo, mut hi, mut sum, mut n) = (255u8, 0u8, 0u64, 0u64);
+        for y in (0..f.Height as usize).step_by(16) {
+            let row = &rows[y * f.RowPitch as usize..];
+            for x in (0..f.Width as usize).step_by(16) {
+                for c in &row[x * 4..x * 4 + 3] {
+                    lo = lo.min(*c);
+                    hi = hi.max(*c);
+                    sum += u64::from(*c);
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 {
+            tracing::info!(
+                frame,
+                lo,
+                hi,
+                mean = sum / n,
+                "frame read back: pixel levels"
+            );
+        }
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
     }
@@ -816,20 +839,32 @@ pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
         }
         let bytes =
             std::slice::from_raw_parts(data.cast::<u8>(), (SLOT * u64::from(GRID * GRID)) as usize);
-        let level = bytes
+        let (brightest, darkest) = bytes
             .chunks(SLOT as usize)
             .flat_map(|pixel| pixel[..3].iter().copied())
-            .max()
-            .unwrap_or(0);
+            .fold((0u8, 255u8), |(hi, lo), c| (hi.max(c), lo.min(c)));
         buffer.Unmap(0, None);
         let mut levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
         if levels.len() == 12 {
             levels.pop_front();
         }
-        levels.push_back(level);
-        level < 8
+        levels.push_back(brightest);
+        WHITE.store(darkest >= 247, std::sync::atomic::Ordering::Relaxed);
+        brightest < 8
     }
 }
+
+/// The probe could not read this frame: forget the last frame's whiteness.
+pub(crate) fn unprobed() {
+    WHITE.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether every pixel of the last probe was (near) white.
+pub(crate) fn white() -> bool {
+    WHITE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static WHITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The brightest probed channel of the last frames, oldest first: a fade
 /// darkens over several, a glitch drops at once.
