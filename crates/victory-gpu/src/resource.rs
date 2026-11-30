@@ -1236,6 +1236,10 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// A small float UAV whose host copy has been zeroed already. The title
+    /// writes only some of its texels (the eye adaptation's 2x2 and 15x9
+    /// steps); the rest must start at zero instead of whatever the heap held.
+    small_zeroed: std::sync::atomic::AtomicBool,
 }
 
 /// Extra mip levels to drop from the top of filled 2D textures
@@ -1383,6 +1387,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
+    r.host.small_zeroed.store(false, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
@@ -1507,6 +1512,66 @@ fn fills(desc: &ResourceDesc) -> bool {
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
 }
 
+/// A small floating-point UAV the title's passes write only part of (the eye
+/// adaptation's 15x9 -> 2x2 -> 1x1 steps). On the console the memory such a
+/// view names starts as zeros, so the texels a pass does not write read as
+/// zero. A host copy placed in a reused heap has no such guarantee: the
+/// unwritten texels were the 1e7..1e8 values that burned the picture white.
+/// `VICTORY_SMALL_UAV_ZERO=0` turns the fill off.
+#[cfg(windows)]
+fn small_float_uav(desc: &ResourceDesc) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SMALL_UAV_ZERO").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    const TEXTURE_2D: u32 = 3;
+    desc.dimension == TEXTURE_2D
+        && desc.width <= 16
+        && desc.height <= 16
+        && desc.depth_or_array_size == 1
+        && desc.mip_levels == 1
+        && desc.sample_count <= 1
+        && matches!(desc.format, 1..=2 | 9..=10 | 15..=16 | 33..=38)
+        && desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32 != 0
+}
+
+/// Zero a freshly made host copy before any pass can bind it. It runs on a
+/// list of ours, submitted on the same queue as the replayed lists, and
+/// waited for before the host copy is handed out.
+#[cfg(windows)]
+fn zero_small_float(
+    this: This,
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    state: u32,
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATES,
+    };
+    let Some(host) = crate::host::host() else { return };
+    let Ok(list) = host.new_list() else { return };
+    let from = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
+    let to = D3D12_RESOURCE_STATE_COPY_DEST;
+    // SAFETY: a live texture and an open list of ours.
+    unsafe {
+        if from != to {
+            list.list
+                .ResourceBarrier(&[crate::host::transition(texture, from, to)]);
+        }
+        crate::texture::zeros(&list, &host, texture);
+        if from != to {
+            list.list
+                .ResourceBarrier(&[crate::host::transition(texture, to, from)]);
+        }
+    }
+    list.close();
+    host.execute_sync_internal(&list);
+    tracing::debug!(resource = ?this, "zeroed a small float UAV at creation");
+    if crate::capture::exposure_trace() {
+        tracing::info!(resource = ?this, "exposure trace: zeroed a small float UAV");
+    }
+}
+
 /// Whether the title fills texture `this` itself ([`fills`]).
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
@@ -1537,6 +1602,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(windows)]
+    let mut state = 0u32;
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -1616,7 +1683,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth texture with unordered access"
             );
         }
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
@@ -1647,6 +1714,21 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
+    #[cfg(windows)]
+    {
+        // The fill submits a list and waits for it; do not hold `made` over
+        // that (the submission may ask for host copies of other textures).
+        let out = made.clone();
+        let zero = r.host.clear.is_none()
+            && small_float_uav(&r.desc)
+            && !r.host.small_zeroed.swap(true, Relaxed);
+        drop(made);
+        if zero && let Some((copy, _)) = &out {
+            zero_small_float(this, &copy.texture, state);
+        }
+        return out;
+    }
+    #[cfg(not(windows))]
     made.clone()
 }
 
@@ -2124,6 +2206,8 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
+            // A later host copy of this texture is a fresh allocation too.
+            r.host.small_zeroed.store(false, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -2766,6 +2850,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            small_zeroed: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
