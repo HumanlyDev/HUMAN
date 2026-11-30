@@ -24,6 +24,42 @@ pub(crate) struct SigElement {
     pub half: bool,
 }
 
+/// The elements a stage declares to the host. On one without barycentrics,
+/// the console's `SV_Barycentrics` becomes an ordinary `BARY` interpolant: the
+/// pixel shader still reads the same channels, and the fallback's vertex
+/// shader writes the semantic ([`super::mesh_vs`]), but no stage asks the host
+/// for the system value. The layout (component type, columns, interpolation,
+/// and which channels are read) is left as the shader expects it.
+pub(crate) fn host_elements(elements: &[SigElement]) -> Vec<SigElement> {
+    if super::lower::host_barycentrics() {
+        return elements.to_vec();
+    }
+    elements
+        .iter()
+        .map(|e| {
+            if e.kind != 28 {
+                return e.clone();
+            }
+            let mut e = e.clone();
+            e.name = "BARY".into();
+            e.kind = 0;
+            // A plain semantic needs a register; the system value had none.
+            // Keep `index`: two barycentric modes use indices 0 and 1 and
+            // must not become the same host semantic.
+            // vkd3d checks that a pixel input and the vertex output it links
+            // to name the same register, so the weights go to a register no
+            // other element of either stage is packed at (28, 29: the host's
+            // pixel inputs stop well below 32).
+            e.row = Some(28 + e.index);
+            // The fallback's vertex shader writes the same weight at every
+            // vertex; declare it constant so the pixel stage reads that
+            // value without interpolating the three identical values.
+            e.interp = 1;
+            e
+        })
+        .collect()
+}
+
 impl SigElement {
     fn system_value(&self) -> u32 {
         match self.kind {

@@ -83,6 +83,9 @@ pub(crate) struct Parts<'a> {
     pub mesh_stride: u32,
     /// Force `image_bvh*_intersect_ray` to miss at the root without reading memory.
     pub force_bvh_miss: bool,
+    /// Mesh: emit a compute shader that writes the outputs to the mesh
+    /// output UAVs ([`super::MeshLayout`]) instead of a mesh shader.
+    pub mesh_as_compute: bool,
 }
 
 enum Stop {
@@ -153,6 +156,11 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+/// Mesh output UAV registers (in [`super::shader::MESH_OUT_SPACE`]).
+const MESH_VERTICES: u8 = 0;
+const MESH_INDICES: u8 = 1;
+const MESH_PRIMITIVES: u8 = 2;
+
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
 const ORDERED_PS_DONE: u16 = 7;
 /// Hardware register (of `s_setreg_b32`) a pixel wave names its packer in
@@ -1156,11 +1164,60 @@ fn ticket_on() -> bool {
     std::env::var_os("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0")
 }
 
+/// Whether a group needs the `wave_base` ticket counter. It is only for hosts
+/// whose waves are no wider than the console's: the counter's first lane adds
+/// the number of *active host lanes* to it, and `wave_base` takes that as a
+/// console wave's width. A wider host wave holds several console waves, whose
+/// threads are already numbered by `base + lane_index` (both halves in one
+/// host wave); a ticket there would count 64 lanes against a console width of
+/// 32 and hand out thread indices past the group, so their writes land
+/// outside the intended range.
+fn ticket_width(group: u32, wave: u32, host: u32) -> bool {
+    group > wave && wave >= host
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what
+/// it writes for the console's own hardware, and whether the host has pixel
+/// barycentrics. A translation made for one host must not be served on one
+/// that differs in any of them.
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(host_barycentrics()),
+    ]
+}
+
+/// Whether the host can run pixel shaders that read `SV_Barycentrics`. True
+/// until a host says otherwise ([`set_host_barycentrics`]): without a device
+/// query, translations keep the console's system value.
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Tells the translator whether the host supports pixel-shader barycentrics.
+/// On one that does not, the console's element is declared as an ordinary
+/// `BARY` interpolant instead ([`super::container`]), written by the
+/// fallback's vertex shader ([`super::mesh_vs`]).
+pub fn set_host_barycentrics(supported: bool) {
+    HOST_BARYCENTRICS.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_barycentrics`], for its thread only, as
+    /// [`TEST_RDNA`] is for [`host_rdna`].
+    pub(super) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether translated pixel shaders may use `SV_Barycentrics`.
+pub(super) fn host_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BARYCENTRICS.get() {
+        return on;
+    }
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1584,13 +1641,24 @@ impl<'a> Lower<'a> {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
-            } else if console_lanes && group > wave && ticket_on() {
+            } else if console_lanes && ticket_on() && ticket_width(group, wave, host_max_wave()) {
                 // the flat id rounded down is not a host wave's base on every host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
-                s.wave_size = Some(wave);
+                // A host whose waves are 64 lanes cannot run a program that
+                // asks for 32: it refuses the pipeline (vkd3d:
+                // "Required WaveSize range [32, 32], but supported range is
+                // [64, 64]"). Such a program is left without a wave size, so
+                // the host runs it in a wave of 64, which holds two console
+                // waves; lane code that stays inside one console wave keeps
+                // its meaning when the emitter masks by the console width.
+                if wave == 32 && host_max_wave() == 64 {
+                    s.wave_size = None;
+                } else {
+                    s.wave_size = Some(wave);
+                }
             }
         }
         // The title's barriers a thread of the group may never reach, which
@@ -1637,6 +1705,7 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            s.mesh_as_compute = x.mesh_as_compute;
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -4663,7 +4732,13 @@ impl<'a> Lower<'a> {
             118,
             &[flat],
         );
-        let wave = self.s.wave_size.expect("set with console lanes");
+        // A console wave32 program on a host of 64-lane waves is deliberately
+        // emitted without a wave size (see where `wave_size` is cleared): the
+        // host runs two console waves in one, and the lane layout here still
+        // wraps at the console's 32 lanes, as in `console_thread`. Using
+        // `expect` here panicked the translator on those programs, which took
+        // out every pipeline worker one after another.
+        let wave = self.s.wave_size.unwrap_or(32);
         let mask = self.s.m.i32(!(wave - 1));
         let base = self.s.m.bin(e, Bin::And, first, mask);
         let lane = self.lane_index();
@@ -4693,7 +4768,7 @@ impl<'a> Lower<'a> {
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
         }
-        if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
+        if !(1..=128).contains(&threads) || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
@@ -4723,8 +4798,10 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if !self.s.mesh_as_compute {
+            self.s
+                .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -4743,17 +4820,64 @@ impl<'a> Lower<'a> {
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
+            if self.s.mesh_as_compute {
+                self.mesh_out_store(MESH_INDICES, index, &[z, z, z]);
+            } else {
+                self.s.op(
+                    self.cur,
+                    "emitIndices",
+                    Attr::NoUnwind,
+                    void,
+                    169,
+                    &[index, z, z, z],
+                );
+            }
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// Mesh run as compute: stores `vals` (consecutive dwords) for vertex or
+    /// primitive `slot` of this group in mesh output UAV `out`, at dword
+    /// `dword` of its record. See [`super::MeshLayout`] for the layout.
+    fn mesh_out_store_at(&mut self, out: u8, slot: V, dword: u32, vals: &[V]) {
+        let mesh = self.s.mesh.expect("mesh");
+        let (per_group, record) = match out {
+            MESH_VERTICES => (mesh.max_vertices, 4 * self.s.outputs.len() as u32),
+            MESH_INDICES => (mesh.max_primitives, 3),
+            _ => (mesh.max_primitives, 4 * self.s.prims.len() as u32),
+        };
+        let c = self.cur;
+        let g = self.mesh_group_id();
+        let n = self.s.m.i32(per_group);
+        let first = self.s.m.bin(c, Bin::Mul, g, n);
+        let index = self.s.m.bin(c, Bin::Add, first, slot);
+        let rec = self.s.m.i32(record * 4);
+        let base = self.s.m.bin(c, Bin::Mul, index, rec);
+        let within = self.s.m.i32(dword * 4);
+        let off = self.s.m.bin(c, Bin::Add, base, within);
+        let h = self.s.mesh_out_handle(out);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mut args = vec![h, off, iu];
+        args.extend(vals);
+        args.resize(3 + 4, iu);
+        args.push(self.s.m.i8((1u8 << vals.len()) - 1));
+        args.push(self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s
+            .op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    fn mesh_out_store(&mut self, out: u8, slot: V, vals: &[V]) {
+        self.mesh_out_store_at(out, slot, 0, vals);
+    }
+
+    /// Mesh run as compute: the group's number (its id in x).
+    fn mesh_group_id(&mut self) -> V {
+        let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        g
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -12419,7 +12543,19 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
+            let comp = el.comp;
+            if self.s.mesh_as_compute {
+                // The record holds every output's four dwords, raw bits.
+                let out = if primitive {
+                    MESH_PRIMITIVES
+                } else {
+                    MESH_VERTICES
+                };
+                let slot = self.mesh_thread();
+                self.mesh_out_store_at(out, slot, id as u32 * 4 + u32::from(col), &[x]);
+                continue;
+            }
+            let (suffix, x) = match comp {
                 9 if half.is_some() => {
                     let f = self.as_float(x);
                     (".f32", if colour { self.scrub_nan(f) } else { f })
@@ -12492,25 +12628,39 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
-        let mut indices = [z; 3];
-        for (k, slot) in indices.iter_mut().enumerate() {
+        // Run as compute, indices are into the vertex buffer of all groups:
+        // this group's first vertex is added (a culled triangle stays 0, 0, 0).
+        let first = if self.s.mesh_as_compute {
+            let g = self.mesh_group_id();
+            let n = self.s.m.i32(self.s.mesh.expect("mesh").max_vertices);
+            Some(self.s.m.bin(c, Bin::Mul, g, n))
+        } else {
+            None
+        };
+        let mut indices = Vec::new();
+        for k in 0..3 {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
+            let mut i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
-            *slot = i;
+            if let Some(first) = first {
+                i = self.s.m.bin(c, Bin::Add, i, first);
+            }
+            indices.push(self.s.m.select(c, culled, z, i));
         }
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
+        if self.s.mesh_as_compute {
+            self.mesh_out_store(MESH_INDICES, flat, &indices);
+        } else {
+            let mut args = vec![flat];
+            args.extend(indices);
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -12870,11 +13020,25 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower, ticket_width};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
     use crate::{io, ir, resource, structure};
+
+    #[test]
+    fn a_wider_host_wave_does_not_take_a_console_ticket() {
+        // A console wave32 in a 64-lane host wave has its threads numbered by
+        // base + lane; the ticket counts the host's 64 lanes against width 32.
+        assert!(!ticket_width(256, 32, 64));
+        assert!(!ticket_width(32, 32, 64));
+        // A host wave no wider than the console's still needs the counter.
+        assert!(ticket_width(256, 32, 32));
+        assert!(ticket_width(256, 64, 64));
+        assert!(ticket_width(128, 64, 32));
+        // A single console wave fits one host wave without a counter.
+        assert!(!ticket_width(32, 32, 32));
+    }
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -13030,6 +13194,7 @@ mod tests {
             prims: vec![],
             mesh_stride: 0,
             force_bvh_miss: false,
+            mesh_as_compute: false,
         })
         .map(|_| ())
     }
@@ -13081,6 +13246,7 @@ mod tests {
             prims: vec![],
             mesh_stride: 0,
             force_bvh_miss: false,
+            mesh_as_compute: false,
         })
     }
 
@@ -13252,6 +13418,7 @@ mod tests {
             prims: vec![],
             mesh_stride: 0,
             force_bvh_miss: false,
+            mesh_as_compute: false,
         }).unwrap();
 
         let container =

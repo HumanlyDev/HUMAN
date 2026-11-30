@@ -73,6 +73,12 @@ pub(crate) struct Shader {
     /// ([`Shader::walks`]).
     #[cfg(windows)]
     walks: OnceLock<bool>,
+    /// A mesh program run as compute (hosts without mesh shaders).
+    #[cfg(windows)]
+    mesh_fallback: OnceLock<Option<victory_shader::emit::MeshFallback>>,
+    /// Whether its mesh program outputs more than D3D12 allows a mesh shader.
+    #[cfg(windows)]
+    mesh_over_limit: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -129,6 +135,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 walks: OnceLock::new(),
+                #[cfg(windows)]
+                mesh_fallback: OnceLock::new(),
+                #[cfg(windows)]
+                mesh_over_limit: OnceLock::new(),
             })
         })
         .clone()
@@ -176,6 +186,8 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
+                #[cfg(feature = "diagnostics")]
+                tracing::info!(stage = self.stage, hash = %self.hash, "translating a shader");
                 let done = translate(&self.container);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -210,6 +222,52 @@ impl Shader {
                 done.ok()
             })
             .as_ref()
+    }
+
+    /// The mesh program run as compute and drawn by a vertex shader, made on
+    /// first use (or read from the shader cache); one that does not
+    /// translate is logged once.
+    pub(crate) fn mesh_fallback(&self) -> Option<&victory_shader::emit::MeshFallback> {
+        self.mesh_fallback
+            .get_or_init(|| {
+                let done = crate::shader_cache::mesh_fallback(&self.container);
+                match &done {
+                    Ok(f) => tracing::info!(
+                        hash = %self.hash,
+                        layout = ?f.layout,
+                        expanded = f.expanded,
+                        "mesh shader translated as compute"
+                    ),
+                    Err(e) => tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "mesh shader does not translate as compute"
+                    ),
+                }
+                done.ok()
+            })
+            .as_ref()
+    }
+
+    /// Whether its mesh program outputs more per group than D3D12's
+    /// [`MESH_OUTPUT_LIMIT`](victory_shader::emit::MESH_OUTPUT_LIMIT) allows
+    /// a mesh shader (the device refuses such a pipeline), so that it must
+    /// run as compute even on a host with mesh shaders; logged once.
+    pub(crate) fn mesh_over_limit(&self) -> bool {
+        *self.mesh_over_limit.get_or_init(|| {
+            match victory_shader::emit::mesh_output_bytes(&self.container) {
+                Ok(Some(bytes)) if bytes > victory_shader::emit::MESH_OUTPUT_LIMIT => {
+                    tracing::info!(
+                        hash = %self.hash,
+                        bytes,
+                        limit = victory_shader::emit::MESH_OUTPUT_LIMIT,
+                        "mesh shader outputs more than D3D12 allows; it runs as compute"
+                    );
+                    true
+                }
+                _ => false,
+            }
+        })
     }
 }
 
@@ -583,6 +641,25 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// The queue/watchdog line for the frame report.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn make_line() {
+    make::line();
+}
+
+/// Why `this` has no host pipeline, for a diagnostic that wants to name the
+/// category itself (an indirect execution vs an ordinary draw).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn drop_reason(this: This) -> Option<String> {
+    if this.is_null() {
+        return Some("no pipeline set".to_owned());
+    }
+    let p = pipeline(this);
+    skipped_shader(p)
+        .map(|hash| format!("skipped shader {hash}"))
+        .or_else(|| make::missing(&p.host))
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -639,15 +716,7 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
-    let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
-    } else {
-        let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
-    };
-    if let Some(why) = why {
+    if let Some(why) = drop_reason(this) {
         note_why(why);
     }
 }
@@ -690,7 +759,7 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = make::pending(shaders.clone(), graphics);
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]

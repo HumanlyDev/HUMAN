@@ -183,6 +183,7 @@ pub(super) fn build_compute_shader(
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        mesh_as_compute: false,
         force_bvh_miss: false,
     })?;
     let shader = HostShader {
@@ -693,6 +694,7 @@ fn a_structure_that_returns_triangle_ids_is_refused_by_name() {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        mesh_as_compute: false,
         force_bvh_miss: false,
     });
     match r {

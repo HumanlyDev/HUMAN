@@ -966,7 +966,7 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
-        if crate::capture::listed(frame) {
+        if crate::capture::listed(frame) || (crate::capture::exposure_trace() && frame % 16 == 0) {
             before_sync();
             crate::capture::dump_targets(frame);
         }
@@ -1121,20 +1121,22 @@ fn show_planes(
 /// not, with what was presented and how many draws ran since.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
-    static LAST: std::sync::Mutex<(bool, u64, u64)> = std::sync::Mutex::new((false, 0, 0));
+    static LAST: std::sync::Mutex<(bool, bool, u64, u64)> =
+        std::sync::Mutex::new((false, false, 0, 0));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let drawn = crate::draw::drawn();
     let black = shown.unwrap_or(false);
+    let white = crate::capture::white();
     let draws = crate::draw::take_frame();
     if black && !last.0 {
-        last.2 += 1;
+        last.3 += 1;
         tracing::warn!(
             frame,
             resource = ?resource,
             state = format_args!("{state:#x}"),
-            draws = drawn - last.1,
+            draws = drawn - last.2,
             copied = shown.is_some(),
-            black_frames = last.2,
+            black_frames = last.3,
             levels = ?crate::capture::recent_levels(),
             "a black frame after a frame that was not"
         );
@@ -1143,12 +1145,23 @@ fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
         }
         AFTER.store(frame + 6, Ordering::Relaxed);
     }
+    if white && !last.1 {
+        tracing::warn!(
+            frame,
+            resource = ?resource,
+            state = format_args!("{state:#x}"),
+            draws = drawn - last.2,
+            copied = shown.is_some(),
+            levels = ?crate::capture::recent_levels(),
+            "a white frame after a frame that was not"
+        );
+    }
     // Six frames on: the levels around it (a fade or a single drop).
     static AFTER: AtomicU64 = AtomicU64::new(0);
     if AFTER.load(Ordering::Relaxed) == frame {
         tracing::warn!(frame, levels = ?crate::capture::recent_levels(), "levels after the black frame");
     }
-    *last = (black, drawn, last.2);
+    *last = (black, white, drawn, last.3);
 }
 
 /// A run of destination pages: how they are mapped (0 pool pages from

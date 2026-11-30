@@ -1192,6 +1192,15 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Whether a small float UAV's contents are known: 0 unknown (a fresh
+    /// allocation may hold anything), 1 being zeroed on a list of ours,
+    /// 2 zeroed. On the copy, not on the title resource: when memory is used
+    /// again the new copy starts unknown without a flag to reset by hand.
+    /// [`hosted`] waits out state 1 before handing the copy to a list.
+    small_zero: std::sync::atomic::AtomicU8,
+    /// The mutex and condition for waiting out a zeroing in progress.
+    small_zero_wait: std::sync::Condvar,
+    small_zero_lock: std::sync::Mutex<()>,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1383,6 +1392,8 @@ pub(crate) fn want_level(this: This, first: u32) {
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
+    // The replacement copy is a new allocation: its own `HostTexture` starts
+    // with an unknown contents state, so it is filled again on first use.
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
@@ -1507,6 +1518,91 @@ fn fills(desc: &ResourceDesc) -> bool {
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
 }
 
+/// The shape of a small floating-point UAV the title's passes write only
+/// part of (the eye adaptation's 15x9 -> 2x2 -> 1x1 steps). On the console
+/// the memory such a view names starts as zeros, so the texels a pass does
+/// not write read as zero. A fresh host copy has no such guarantee.
+#[cfg(any(windows, test))]
+fn small_float_uav_shape(desc: &ResourceDesc) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    const ALLOW_UNORDERED_ACCESS: u32 = 0x8;
+    desc.dimension == TEXTURE_2D
+        && desc.width <= 16
+        && desc.height <= 16
+        && desc.depth_or_array_size == 1
+        && desc.mip_levels == 1
+        && desc.sample_count <= 1
+        && matches!(desc.format, 1..=2 | 9..=10 | 15..=16 | 33..=38)
+        && desc.flags & ALLOW_UNORDERED_ACCESS != 0
+}
+
+/// Whether this build fills small float UAVs at all
+/// (`VICTORY_SMALL_UAV_ZERO=0` turns it off).
+#[cfg(any(windows, test))]
+fn small_float_uav(desc: &ResourceDesc) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SMALL_UAV_ZERO").is_none_or(|v| v != "0"))
+        && small_float_uav_shape(desc)
+}
+
+/// A zeroing list's submission can ask for host copies again (a twin, a
+/// deferred copy): this thread must not wait for the fill it is doing.
+#[cfg(windows)]
+thread_local! {
+    static ZEROING_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(windows)]
+struct ZeroingGuard(bool);
+#[cfg(windows)]
+impl Drop for ZeroingGuard {
+    fn drop(&mut self) {
+        ZEROING_NOW.with(|z| z.set(self.0));
+    }
+}
+
+/// Zero a freshly made host copy before any pass can bind it. It runs on a
+/// list of ours, submitted on the same queue as the replayed lists, and
+/// waited for before the host copy is handed out. `false` means the fill
+/// could not be recorded, so the copy's contents stay unknown and the next
+/// use tries again.
+#[cfg(windows)]
+fn zero_small_float(this: This, copy: &HostTexture, state: u32) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATES,
+    };
+    let Some(host) = crate::host::host() else { return false };
+    let Ok(list) = host.new_list() else { return false };
+    let texture = &copy.texture;
+    let from = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
+    let to = D3D12_RESOURCE_STATE_COPY_DEST;
+    // SAFETY: a live texture and an open list of ours.
+    unsafe {
+        if from != to {
+            list.list
+                .ResourceBarrier(&[crate::host::transition(texture, from, to)]);
+        }
+        let filled = crate::texture::zeros(&list, &host, texture);
+        if from != to {
+            list.list
+                .ResourceBarrier(&[crate::host::transition(texture, to, from)]);
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        if !filled {
+            return false;
+        }
+    }
+    tracing::debug!(resource = ?this, copy = copy.serial, "zeroed a small float UAV");
+    if crate::capture::exposure_trace() {
+        tracing::info!(
+            resource = ?this,
+            copy = copy.serial,
+            "exposure trace: zeroed a small float UAV"
+        );
+    }
+    true
+}
+
 /// Whether the title fills texture `this` itself ([`fills`]).
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
@@ -1537,6 +1633,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(windows)]
+    let mut state = 0u32;
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -1616,13 +1714,18 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth texture with unordered access"
             );
         }
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
         };
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+        // The title gave a clear value, so the card cleared this allocation
+        // for us at creation: its contents are known without our fill.
+        if r.host.clear.is_some() {
+            host.small_zero.store(2, Relaxed);
+        }
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
@@ -1647,6 +1750,76 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if r.host.used.load(Relaxed) != now {
         r.host.used.store(now, Relaxed);
     }
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        // The state belongs to the copy, not to the title resource: another
+        // resource, a new copy after a sweep or a grown level starts unknown
+        // on its own, with no flag to reset.
+        let out = made.clone();
+        let claim = |copy: &HostTexture| {
+            small_float_uav(&r.desc)
+                && copy
+                    .small_zero
+                    .compare_exchange(0, 1, Acquire, Relaxed)
+                    .is_ok()
+        };
+        let zero = out.as_ref().is_some_and(|(copy, _)| claim(copy));
+        // The fill submits a list and waits for it; do not hold `made` over
+        // that (the submission may ask for host copies of other textures).
+        drop(made);
+        let finish = |copy: &HostTexture| {
+            let was_zeroing = ZEROING_NOW.with(|z| {
+                let was = z.get();
+                z.set(true);
+                was
+            });
+            let _guard = ZeroingGuard(was_zeroing);
+            let filled = zero_small_float(this, copy, state);
+            // On failure leave it unknown: this waiter, or the next use,
+            // tries again instead of publishing an unfilled copy.
+            copy.small_zero.store(if filled { 2 } else { 0 }, Release);
+            copy.small_zero_wait.notify_all();
+            if !filled {
+                tracing::warn!(
+                    resource = ?this,
+                    copy = copy.serial,
+                    "could not zero a small float UAV; the next use will try again"
+                );
+            }
+        };
+        if zero {
+            let copy = &out.as_ref().expect("claimed a zeroing of a made copy").0;
+            finish(copy);
+        } else if let Some((copy, _)) = &out && !ZEROING_NOW.with(|z| z.get()) {
+            // No list or descriptor may bind this copy before the zeros have
+            // landed. The fill runs its own list and waits for that list's
+            // fence, so waiting here is enough; the zeroing thread itself
+            // must not wait (its submission can ask for this copy again).
+            loop {
+                match copy.small_zero.load(Acquire) {
+                    2 => break,
+                    1 => {
+                        let lock = copy
+                            .small_zero_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let _waited = copy
+                            .small_zero_wait
+                            .wait_while(lock, |_| copy.small_zero.load(Acquire) == 1);
+                    }
+                    0 if claim(copy) => {
+                        finish(copy);
+                        break;
+                    }
+                    // Not a small float UAV, or the fill is switched off.
+                    _ => break,
+                }
+            }
+        }
+        return out;
+    }
+    #[cfg(not(windows))]
     made.clone()
 }
 
@@ -2124,6 +2297,8 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
+            // A later host copy of this texture is a new `HostTexture`, whose
+            // contents state starts unknown: no per-resource flag to reset.
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -2310,6 +2485,9 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            small_zero: std::sync::atomic::AtomicU8::new(0),
+            small_zero_wait: std::sync::Condvar::new(),
+            small_zero_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -2335,6 +2513,9 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            small_zero: std::sync::atomic::AtomicU8::new(0),
+            small_zero_wait: std::sync::Condvar::new(),
+            small_zero_lock: std::sync::Mutex::new(()),
         }
     }
 }
@@ -3393,6 +3574,42 @@ mod tests {
         // Boundaries: 59 belongs to the preceding family, 66 is unmapped.
         assert_eq!(family(59), 53);
         assert_eq!(family(66), 66);
+    }
+
+    #[test]
+    fn only_small_float_uavs_need_their_contents_seeded() {
+        const UAV: u32 = 0x8;
+        let mut d = texture(2, 2, 2, 1);
+        d.flags = UAV;
+        assert!(small_float_uav_shape(&d)); // 2x2 R32G32B32A32_FLOAT
+        d.width = 15;
+        d.height = 9;
+        assert!(small_float_uav_shape(&d)); // the luminance pyramid's top
+        d.width = 16;
+        d.height = 16;
+        d.format = 10;
+        assert!(small_float_uav_shape(&d)); // R16G16B16A16_UINT, as float bits
+        d.width = 17;
+        assert!(!small_float_uav_shape(&d));
+        d.width = 2;
+        d.height = 2;
+        d.format = 28;
+        assert!(!small_float_uav_shape(&d)); // 8-bit UNORM, not float
+        d.format = 2;
+        d.mip_levels = 2;
+        assert!(!small_float_uav_shape(&d));
+        d.mip_levels = 1;
+        d.depth_or_array_size = 2;
+        assert!(!small_float_uav_shape(&d));
+        d.depth_or_array_size = 1;
+        d.sample_count = 2;
+        assert!(!small_float_uav_shape(&d));
+        d.sample_count = 1;
+        d.flags = 0;
+        assert!(!small_float_uav_shape(&d)); // no unordered access
+        d.dimension = BUFFER;
+        d.flags = UAV;
+        assert!(!small_float_uav_shape(&d));
     }
 
     type Release = extern "system" fn(This) -> u32;

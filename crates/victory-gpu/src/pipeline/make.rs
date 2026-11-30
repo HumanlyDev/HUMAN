@@ -21,9 +21,12 @@
 //! its end (run textures-d2, the first after a new translation; Belobug
 //! 18e57db8 found the same).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+#[cfg(feature = "diagnostics")]
+use std::collections::HashSet;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::Shader;
@@ -48,6 +51,10 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Making this panicked (in a worker, or on the thread that needed it
+    /// right away). Left as a permanent failure instead of being queued and
+    /// waited for again every frame.
+    panicked: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -80,6 +87,7 @@ const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
     !*ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"))
+        // `host_settings()[0]` is the widest wave; barycentrics is [4].
         && victory_shader::emit::host_settings()[0] == 32
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
@@ -188,6 +196,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
         }
     }
 
@@ -202,9 +211,65 @@ impl Pending {
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        notify();
+    }
+}
+
+/// Title pipelines by the key made in [`Pending::new`]. The title creates
+/// many objects for one and the same combination of shaders and state (the
+/// world's first frame alone binds the same vertex shader in sixty pipeline
+/// objects). Each used to get its own queue entry and its own wait, so the
+/// "being made" queue held the same work over and over and draws of it were
+/// dropped even after the host pipeline had been made under another key.
+static PENDINGS: OnceLock<Mutex<HashMap<String, Weak<Pending>>>> = OnceLock::new();
+
+/// The pending pipeline for these shaders and state, shared by title
+/// pipelines that describe the same host pipeline.
+pub(crate) fn pending(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Arc<Pending> {
+    let made = Arc::new(Pending::new(shaders, graphics));
+    let mut all = PENDINGS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(live) = all.get(made.key()).and_then(|weak| weak.upgrade()) {
+        return live;
+    }
+    all.insert(made.key().to_owned(), Arc::downgrade(&made));
+    made
+}
+
+/// Wakes everybody waiting for a pipeline. Also used when making one panics:
+/// without it the title threads sit in [`wait`] until the whole frame budget
+/// has gone, although no answer will ever come.
+fn notify() {
+    let (lock, done) = &DONE;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    done.notify_all();
+}
+
+/// Makes `p`, keeping a panic from ending the worker (or the title thread).
+/// A translator or a driver that panics on one shader used to take out every
+/// worker in turn: each of them died on the same `OnceLock`, the queue stopped
+/// draining and the frames were left with thousands of "being made" drops.
+fn attempt(p: &Arc<Pending>) {
+    let began = Instant::now();
+    let made = panic::catch_unwind(AssertUnwindSafe(|| p.make()));
+    let elapsed = began.elapsed();
+    if made.is_err() {
+        p.panicked.store(true, Ordering::Relaxed);
+        tracing::error!(
+            key = %p.key,
+            shaders = %hashes(p),
+            "a host pipeline panicked while being made; its draws are dropped"
+        );
+        notify();
+    } else if elapsed > Duration::from_secs(2) {
+        tracing::info!(
+            key = %p.key,
+            ms = elapsed.as_millis() as u64,
+            shaders = %hashes(p),
+            "a host pipeline took long to make"
+        );
     }
 }
 
@@ -212,6 +277,9 @@ impl Pending {
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
+    if p.panicked.load(Ordering::Relaxed) {
+        return Some("panicked while being made".into());
+    }
     match p.made.get() {
         Some(Some(_)) => None,
         None => Some("being made".into()),
@@ -276,10 +344,49 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// What the workers are making now, and since when; one entry per worker.
+#[cfg(feature = "diagnostics")]
+static BUSY: Mutex<Vec<(u32, Instant, String)>> = Mutex::new(Vec::new());
+
+/// Distinct title keys ever queued, beside the count of queue entries: if
+/// the title makes a fresh pipeline object every frame, entries grow while
+/// keys stay the same; if the key itself changes, keys grow too.
+#[cfg(feature = "diagnostics")]
+static KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// One line per frame report: how much of the queue is stuck, in what, and
+/// whether new keys are being made or only new entries for old keys.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line() {
+    let entries = WAITING.load(Ordering::Relaxed);
+    if entries == 0 {
+        return;
+    }
+    let keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    tracing::info!(
+        entries,
+        keys = keys.as_ref().map_or(0, |set| set.len()),
+        "host pipelines waiting to be made (distinct keys above)"
+    );
+    let now = Instant::now();
+    let busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    for (thread, at, shaders) in busy.iter() {
+        let waited = now.saturating_duration_since(*at);
+        if waited > Duration::from_secs(10) {
+            tracing::warn!(
+                thread,
+                ms = waited.as_millis() as u64,
+                %shaders,
+                "a worker has been making this pipeline for ten seconds or more"
+            );
+        }
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.panicked.load(Ordering::Relaxed) {
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -297,10 +404,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.panicked.load(Ordering::Relaxed) {
         return false;
     }
-    p.make();
+    attempt(p);
     p.made.get().is_some_and(|made| made.is_some())
 }
 
@@ -308,7 +415,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.panicked.load(Ordering::Relaxed) {
         return;
     }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
@@ -332,6 +439,9 @@ fn shared_budget() -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    if p.panicked.load(Ordering::Relaxed) {
+        return;
+    }
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
@@ -359,7 +469,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.panicked.load(Ordering::Relaxed) {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -498,7 +608,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            attempt(p);
         }
         return;
     }
@@ -506,6 +616,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            KEYS.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashSet::new)
+                .insert(p.key.clone());
         }
         // (One woken could be a worker that takes passes over the screen
         // alone: it would leave the pipeline to nobody.)
@@ -572,7 +687,18 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
-                        p.make();
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            let mut busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+                            busy.retain(|(id, _, _)| *id != crate::host::thread_id());
+                            busy.push((crate::host::thread_id(), Instant::now(), hashes(&p)));
+                        }
+                        attempt(&p);
+                        #[cfg(feature = "diagnostics")]
+                        BUSY
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .retain(|(id, _, _)| *id != crate::host::thread_id());
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -628,6 +754,16 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    /// Two title pipeline objects with the same shaders and state share one
+    /// pending host pipeline (and one queue entry).
+    #[test]
+    fn equal_descriptions_share_one_pending_pipeline() {
+        let shader = super::super::shader("compute", b"CS_pending_dedup_test");
+        let a = pending(vec![shader.clone()], None);
+        let b = pending(vec![shader], None);
+        assert!(Arc::ptr_eq(&a, &b));
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
