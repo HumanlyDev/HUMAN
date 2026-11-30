@@ -1053,8 +1053,9 @@ impl Drop for Claimed {
 }
 
 /// Records copies of zeros into every subresource of `texture`, which is in
-/// the copy destination state.
-pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) {
+/// the copy destination state. `false`: nothing was recorded (a bad footprint
+/// or no upload buffer), so the caller must not call the contents known.
+pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
@@ -1067,10 +1068,10 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             .GetCopyableFootprints(&d, 0, count, 0, Some(footprints.as_mut_ptr()), None, None, Some(&mut bytes));
     }
     if bytes == 0 || bytes == u64::MAX {
-        return;
+        return false;
     }
     let Some((buffer, data)) = list.upload(host, bytes) else {
-        return;
+        return false;
     };
     // SAFETY: a mapped buffer of `bytes` bytes, just made.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
@@ -1090,6 +1091,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    true
 }
 
 /// Levels on demand (`crate::tiles`): the card itself is about to write
