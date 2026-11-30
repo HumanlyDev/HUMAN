@@ -384,9 +384,37 @@ fn dump_on() -> bool {
     *ON.get_or_init(|| folder().is_some() && crate::switch::on("VICTORY_DUMP_TARGETS"))
 }
 
+/// `VICTORY_EXPOSURE_TRACE=1`: log the numbers in every small float target
+/// (the eye adaptation's 15x9, 5x1, 2x2 and 1x1 steps) every sixteenth frame,
+/// whether or not the frame is one of the captured ones.  The passes that
+/// write them are named by their shader hashes in the same run's
+/// `frame-<n>-ops.txt`.  Off by default: a white frame is the only reason to
+/// pay for the extra read-backs and log lines.
+pub(crate) fn exposure_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EXPOSURE_TRACE"))
+}
+
+fn small_float_target(resource: crate::object::This) -> bool {
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return false;
+    };
+    // SAFETY: a live resource (the copy holds it).
+    let d = unsafe { copy.texture.GetDesc() };
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.SampleDesc.Count <= 1
+        && d.Width <= 16
+        && d.Height <= 16
+        && matches!(d.Format.0, 1..=2 | 9..=10 | 15..=16 | 33..=38)
+}
+
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+    if resource.is_null() {
+        return;
+    }
+    let exposure = exposure_trace() && small_float_target(resource);
+    if !exposure && (!dump_on() || !listed(crate::queue::presented() + 1)) {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -485,12 +513,14 @@ fn dump_one(
             };
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
         }
-        if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
+        if let Some(rgba) = to_rgba(resource, f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
             );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            if listed(frame) || !exposure_trace() {
+                save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            }
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
         }
@@ -584,7 +614,7 @@ fn small_float(bits: u32, man: u32) -> f32 {
 /// as channel values scaled so the largest finite one is white (single
 /// channels: lowest black, highest white, as grey). `None` for formats not
 /// handled.
-fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
+fn to_rgba(resource: crate::object::This, format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(w * h * 4);
     let px = |x: usize, y: usize, n: usize| &rows[y * pitch + x * n..][..n];
     let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
@@ -653,11 +683,13 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
     // lamp on black have the same highest value.
     let above = values.iter().filter(|v| v.iter().any(|c| c.is_finite() && *c > low)).count();
     let nonzero_percent = above as f32 * 100.0 / values.len().max(1) as f32;
-    tracing::info!(format, low, high, nonzero_percent, "target values");
+    tracing::info!(?resource, format, low, high, nonzero_percent, "target values");
     // Small float colour targets (the 1x1 luminance and exposure targets):
     // every texel's four channels as numbers. The picture has no alpha and
-    // eight bits a channel.
-    if matches!(format, 1..=2 | 9..=10) && w * h <= 16 {
+    // eight bits a channel. `resource` lets a run's `frame-<n>-ops.txt` say
+    // which shader wrote the values (its hash is on the line with this view).
+    if matches!(format, 1..=2 | 9..=10) && w * h <= (if exposure_trace() { 256 } else { 16 }) {
+        let mut all = Vec::with_capacity(w * h);
         for y in 0..h {
             for x in 0..w {
                 let b = px(x, y, n);
@@ -666,8 +698,12 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
                 } else {
                     [0, 1, 2, 3].map(|i| half(u16_at(b, i)))
                 };
-                tracing::info!(format, x, y, ?texel, "target texel");
+                tracing::info!(?resource, format, x, y, ?texel, "target texel");
+                all.push(texel);
             }
+        }
+        if exposure_trace() {
+            tracing::info!(?resource, format, width = w, height = h, ?all, "exposure trace: small target texels");
         }
     }
     // R32_UINT targets hold packed light (the title reads them back as
@@ -889,11 +925,11 @@ mod tests {
     fn unorm16_and_xr_bias_targets_decode_as_their_formats() {
         // Red 0x8000 (a half-float -0), green 0x4000, blue 0.
         let unorm16 = [0x00, 0x80, 0x00, 0x40, 0, 0, 0xff, 0xff];
-        assert_eq!(super::to_rgba(11, 1, 1, 8, &unorm16), Some(vec![255, 127, 0, 255]));
+        assert_eq!(super::to_rgba(std::ptr::null(), 11, 1, 1, 8, &unorm16), Some(vec![255, 127, 0, 255]));
         // Red 0x3ff, green 0x1ff, blue 0, alpha 3.
         let xr = (0x3ffu32 | 0x1ff << 10 | 3 << 30).to_le_bytes();
-        assert_eq!(super::to_rgba(89, 1, 1, 4, &xr), Some(vec![255, 127, 0, 255]));
+        assert_eq!(super::to_rgba(std::ptr::null(), 89, 1, 1, 4, &xr), Some(vec![255, 127, 0, 255]));
         // B8G8R8A8 still swaps to RGBA.
-        assert_eq!(super::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]), Some(vec![3, 2, 1, 255]));
+        assert_eq!(super::to_rgba(std::ptr::null(), 87, 1, 1, 4, &[1, 2, 3, 4]), Some(vec![3, 2, 1, 255]));
     }
 }
