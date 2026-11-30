@@ -3973,18 +3973,31 @@ fn read_backs(list: &HostList) {
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
                 }
-                // The walls trace: what the title is handed (one row of at
-                // most 24 values: its 5x1 and 1x1 float targets).
-                if walls_trace() && *rows == 1 && *row <= 96 {
+                // What the title is handed (one row of at most 24 values:
+                // its 5x1 and 1x1 exposure-metering targets). The exposure
+                // trace needs the CPU side too: the GPU-side texels the
+                // same trace logs are what the title *read*, not what its
+                // code did with them.
+                if (walls_trace() || crate::capture::exposure_trace()) && *rows == 1 && *row <= 96 {
                     let mut values = [0f32; 24];
                     std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
-                    tracing::info!(
-                        frame = crate::frame::current(),
-                        to = format_args!("{:#x}", *at),
-                        bytes = *row,
-                        values = ?&values[..*row / 4],
-                        "walls trace: a read-back lands in title memory"
-                    );
+                    if walls_trace() {
+                        tracing::info!(
+                            frame = crate::frame::current(),
+                            to = format_args!("{:#x}", *at),
+                            bytes = *row,
+                            values = ?&values[..*row / 4],
+                            "walls trace: a read-back lands in title memory"
+                        );
+                    } else {
+                        tracing::info!(
+                            frame = crate::frame::current(),
+                            to = format_args!("{:#x}", *at),
+                            bytes = *row,
+                            values = ?&values[..*row / 4],
+                            "exposure trace: a read-back lands in title memory"
+                        );
+                    }
                 }
                 buffer.Unmap(0, None);
             }
