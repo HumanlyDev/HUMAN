@@ -829,6 +829,15 @@ fn dropped(pipeline: usize) {
 /// tells which pass it was.
 #[cfg(feature = "diagnostics")]
 fn dropped_targets(pipeline: usize, targets: &[usize]) {
+    // A draw with one target writes a whole layer of the frame. Counting
+    // every such drop (not just the first per pipeline) tells the frame
+    // report whether a service target is still being lost after the first
+    // world frames, when its pipeline was "being made".
+    if targets.len() == 1 {
+        let why = crate::pipeline::drop_reason(pipeline as This)
+            .unwrap_or_else(|| "no host pipeline".to_owned());
+        crate::pipeline::note_why(format!("single-target layer ({why})"));
+    }
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if seen.contains(&pipeline) {

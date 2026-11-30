@@ -153,13 +153,23 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
-    /// Whether the draws are a pass over the screen: no vertex input, no
-    /// depth or stencil, a target. Such passes fill tables once; their shaders
+    /// Whether the draws are a pass over the screen: no vertex input, a
+    /// target, triangle topology. Such passes fill tables once; their shaders
     /// are few. (After Belobug/VIctory-Belobug-AMD 18e57db8.)
+    ///
+    /// A draw with exactly one target and no vertex input is a pass over the
+    /// screen even when it tests depth or stencil: the title's whole-target
+    /// layers (the stencil-masked write of 0x4db41b60 in the cutscene, for
+    /// one) look like that. They write one service target for the whole
+    /// frame; dropping one loses the layer, not a single object. Give them
+    /// the screen pass' pipeline wait budget and queue priority so a first
+    /// use cannot lose the whole pass to the "being made" race.
     pub(crate) fn screen_pass(&self) -> bool {
+        let one_target = self.targets.NumRenderTargets == 1;
         self.inputs.is_empty()
             && (self.depth_format == DXGI_FORMAT_UNKNOWN
-                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
+                || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool()
+                || one_target)
             && self.targets.NumRenderTargets > 0
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
@@ -787,12 +797,32 @@ impl HostPipeline {
                     return None;
                 }
             };
+            // The fallback draws the title's pixel shader into the title's
+            // render targets, so it needs the same host blend state as any
+            // other graphics pipeline. In particular the console ignores
+            // blending on integer targets while D3D12 honours it: with the
+            // raw state a fallback pass adds its value to such a target once
+            // per draw (the world draws thousands a frame), and a layer the
+            // title expects to be overwritten turns into a saturated mess.
+            let blend = host_blend(&g.blend, &g.targets);
+            if std::env::var_os("VICTORY_FALLBACK_STATE").is_some() {
+                let formats = &g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize];
+                tracing::info!(
+                    ?shaders,
+                    ?formats,
+                    independent = g.blend.IndependentBlendEnable.as_bool(),
+                    src = ?[0, 1, 2, 3, 4, 5, 6, 7].map(|i| blend.RenderTarget[i].SrcBlend.0),
+                    dst = ?[0, 1, 2, 3, 4, 5, 6, 7].map(|i| blend.RenderTarget[i].DestBlend.0),
+                    enabled = ?[0, 1, 2, 3, 4, 5, 6, 7].map(|i| blend.RenderTarget[i].BlendEnable.as_bool()),
+                    "mesh fallback blend state"
+                );
+            }
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
                 VS: bytes(&vertex.dxil),
                 PS: code(1),
-                BlendState: g.blend,
+                BlendState: blend,
                 SampleMask: g.sample_mask,
                 RasterizerState: g.rasterizer,
                 DepthStencilState: g.depth,
