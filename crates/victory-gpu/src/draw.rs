@@ -3432,7 +3432,73 @@ impl State {
         if !compute && !list_slots().is_empty() {
             text.push_str(&self.slots_text());
         }
+        let extra = self.exposure_input_text(compute);
+        if !extra.is_empty() {
+            text.push_str(&extra);
+        }
         text
+    }
+
+    /// `VICTORY_EXPOSURE_TRACE=1`: the numbers the luminance pyramid's init
+    /// pass (`5e436c09d90ed218`) starts from. Its CBV holds the sub-rectangle
+    /// and its reciprocal, the 16-byte buffer holds the scalar that scales the
+    /// HDR input; a wrong value there explains why one of the three 15x9
+    /// outputs is orders of magnitude above the other two. The resulting
+    /// targets are logged separately by `capture::dump_one`.
+    #[cfg(feature = "diagnostics")]
+    fn exposure_input_text(&self, compute: bool) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        if !crate::capture::exposure_trace() {
+            return out;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return out;
+        };
+        if !p
+            .stages
+            .iter()
+            .any(|s| s.shader.hash == "5e436c09d90ed218")
+        {
+            return out;
+        }
+        let floats = |addr: u64, len: u64, label: &str, out: &mut String| {
+            if len == 0 || len > 4096 || !crate::texture::committed(addr as *const u8, len as usize) {
+                return;
+            }
+            // SAFETY: the view names committed, readable memory of `len` bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len as usize) };
+            let values: Vec<f32> = bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let _ = write!(out, " {label}({addr:#x}, {len}) {values:?}");
+        };
+        for stage in &p.stages {
+            if stage.shader.hash != "5e436c09d90ed218" {
+                continue;
+            }
+            for u in &stage.translated().used {
+                let (RootType::Table, Some(Root::Table(table))) =
+                    (u.root, self.roots_ref(compute).get(usize::from(u.slot)))
+                else {
+                    continue;
+                };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                match crate::descriptor::view(handle).as_ref() {
+                    Some(View::Constant(addr, size)) => {
+                        floats(*addr, u64::from(*size), "CBV", &mut out)
+                    }
+                    Some(v @ View::Shader(..)) => {
+                        if let Some((addr, len)) = crate::descriptor::host::buffer_range(v) {
+                            floats(addr, len, "BUF", &mut out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 
     /// For the frame listing, after a draw whose shader `VICTORY_LIST_SLOTS`
