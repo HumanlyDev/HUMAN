@@ -1164,6 +1164,18 @@ fn ticket_on() -> bool {
     std::env::var_os("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0")
 }
 
+/// Whether a group needs the `wave_base` ticket counter. It is only for hosts
+/// whose waves are no wider than the console's: the counter's first lane adds
+/// the number of *active host lanes* to it, and `wave_base` takes that as a
+/// console wave's width. A wider host wave holds several console waves, whose
+/// threads are already numbered by `base + lane_index` (both halves in one
+/// host wave); a ticket there would count 64 lanes against a console width of
+/// 32 and hand out thread indices past the group, so their writes land
+/// outside the intended range.
+fn ticket_width(group: u32, wave: u32, host: u32) -> bool {
+    group > wave && wave >= host
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, what
 /// it writes for the console's own hardware, and whether the host has pixel
@@ -1629,7 +1641,7 @@ impl<'a> Lower<'a> {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
-            } else if console_lanes && group > wave && ticket_on() {
+            } else if console_lanes && ticket_on() && ticket_width(group, wave, host_max_wave()) {
                 // the flat id rounded down is not a host wave's base on every host (#1243)
                 ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
@@ -13008,11 +13020,25 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower, ticket_width};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
     use crate::{io, ir, resource, structure};
+
+    #[test]
+    fn a_wider_host_wave_does_not_take_a_console_ticket() {
+        // A console wave32 in a 64-lane host wave has its threads numbered by
+        // base + lane; the ticket counts the host's 64 lanes against width 32.
+        assert!(!ticket_width(256, 32, 64));
+        assert!(!ticket_width(32, 32, 64));
+        // A host wave no wider than the console's still needs the counter.
+        assert!(ticket_width(256, 32, 32));
+        assert!(ticket_width(256, 64, 64));
+        assert!(ticket_width(128, 64, 32));
+        // A single console wave fits one host wave without a counter.
+        assert!(!ticket_width(32, 32, 32));
+    }
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
